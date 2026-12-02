@@ -4,16 +4,7 @@ Shader sources, skills and authoring assets for Holodeck. HolodeckMac loads this
 
 ## Authoring
 
-Use [the Holodeck authoring skill](skills/holodeck-authoring/SKILL.md), [reuse library](docs/shader-library.md), and [authoring workflow](docs/shader-authoring.md). The skill locates the requested library checkout explicitly; its installation directory is not assumed to contain the assets. Generic Metal technique skills remain under `vendor/metal-skills`.
-
-1. Search assets with `rg` and read their specifications, contracts and examples directly.
-2. Copy a matching template into an unused asset directory, refuse overwrites, replace all placeholders, and refine the source and metadata. Bodies implement `float3 shade(float2 p, float time, float2 pixel)`.
-3. Register every new copyable source and its upstream notice obligations in `authoring.json`.
-4. Complete the [native checker preflight](docs/shader-authoring.md#native-checker-preflight), then run the selected executable's `library validate ROOT --compile`; use `--gpu` locally for actual regression probes. Reuse the selected executable and absolute `--python` interpreter for every native command. Validation includes unlisted shaders and temporary template instances; local compilation covers every complete shader, snippet example, and shader/snippet template for macOS and tvOS.
-5. Render with the selected executable's `library render ROOT shader my-scene --times 0,3,10` and the same `--python` interpreter. Inspect samples, motion and target-device performance in Holodeck.
-6. When selected, add the stable ID to the ordered `shaders` array in `index.json` and appropriate collections. Commit source and metadata, select this folder in **HolodeckMac → Settings → Shader Library**, then press **Reload Shaders**.
-
-Only indexed shaders enter the app catalog. Snippets, originals, templates, documentation, provenance, and `reuse` links remain authoring assets. Original references and required source license notices must be preserved. Technical verification does not imply editorial selection.
+Start with the [shader library guide](docs/shader-library.md) to browse techniques, trace upstream sources, choose a template, or verify and publish a shader. Only shaders selected in `index.json` appear in the app catalog.
 
 ## External tooling
 

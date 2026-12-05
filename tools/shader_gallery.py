@@ -323,6 +323,37 @@ def write_warning_summary(warnings, *, failed=False):
         warn(f"Could not write the GitHub Actions summary: {error}")
 
 
+def read_gallery_index(path):
+    index = read_json(path)
+    if not isinstance(index, dict):
+        raise ValueError(f"{path.name}: expected a JSON object")
+
+    shader_ids = index.get("shaders")
+    if not isinstance(shader_ids, list) or any(
+        not isinstance(shader_id, str) or not shader_id for shader_id in shader_ids
+    ):
+        raise ValueError(f"{path.name}: shaders must be a list of shader IDs")
+    indexed = set(shader_ids)
+
+    collections = index.get("collections", [])
+    if not isinstance(collections, list):
+        raise ValueError(f"{path.name}: collections must be a list")
+    for position, collection in enumerate(collections):
+        entry = f"{path.name}: collections[{position}]"
+        if not isinstance(collection, dict):
+            raise ValueError(f"{entry} must be an object")
+        name = collection.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"{entry}.name must be a nonempty string")
+        members = collection.get("shaderIDs")
+        if not isinstance(members, list) or not members or any(
+            not isinstance(shader_id, str) or shader_id not in indexed for shader_id in members
+        ):
+            raise ValueError(f"{entry}.shaderIDs must be a nonempty list of indexed shader IDs")
+
+    return index
+
+
 def build(root, *, checker_artifact=None):
     warnings = []
 
@@ -332,7 +363,7 @@ def build(root, *, checker_artifact=None):
 
     failed = True
     try:
-        index = read_json(root / "index.json")
+        index = read_gallery_index(root / "index.json")
         build_site(root, index, build_warning, checker_artifact)
         failed = False
     finally:
@@ -343,13 +374,6 @@ def build_site(root, index, build_warning, checker_artifact):
     revision = subprocess.check_output(
         ["git", "-C", str(root), "rev-parse", "HEAD"], text=True,
     ).strip()
-    bootstrap = [sys.executable, "-I", str(root / "tools/checker_bootstrap.py")]
-    if checker_artifact is None:
-        prepared = subprocess.check_output([*bootstrap, "prepare"], text=True)
-        checker = json.loads(prepared)["artifactPath"]
-    else:
-        checker = str(checker_artifact.resolve())
-        subprocess.run([*bootstrap, "verify-artifact", "--artifact", checker], check=True)
     gallery = root / "gallery"
     indexed = index["shaders"]
     try:
@@ -374,7 +398,16 @@ def build_site(root, index, build_warning, checker_artifact):
     destination.parent.mkdir(exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix=".gallery-", dir=destination.parent) as directory:
-        site = Path(directory) / "site"
+        scratch = Path(directory)
+        bootstrap = [sys.executable, "-I", str(root / "tools/checker_bootstrap.py")]
+        if checker_artifact is None:
+            prepared = subprocess.check_output([*bootstrap, "prepare"], text=True)
+            checker_artifact = Path(json.loads(prepared)["artifactPath"])
+        checker = scratch / "checker.pyz"
+        shutil.copyfile(checker_artifact, checker)
+        subprocess.run([*bootstrap, "verify-artifact", "--artifact", str(checker)], check=True)
+
+        site = scratch / "site"
         sources = site / "sources"
         previews = site / "previews"
         sources.mkdir(parents=True)
@@ -385,7 +418,7 @@ def build_site(root, index, build_warning, checker_artifact):
         for shader_id in indexed:
             assembled = sources / f"{shader_id}.metal"
             subprocess.run(
-                [sys.executable, "-I", checker, "assemble", str(root), "shader", shader_id,
+                [sys.executable, "-I", str(checker), "assemble", str(root), "shader", shader_id,
                  "--output", str(assembled)],
                 check=True,
             )

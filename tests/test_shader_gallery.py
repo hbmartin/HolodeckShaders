@@ -116,13 +116,23 @@ class BuildSummaryTests(unittest.TestCase):
         (self.gallery / "style.css").write_text("body {}", encoding="utf-8")
         (self.gallery / "gallery.js").write_text("", encoding="utf-8")
         self.summary = self.root / "step-summary.md"
+        self.artifact = self.root / "prepared checker.pyz"
+        self.artifact.write_bytes(b"prepared checker")
+        self.site = self.root / "dist/HolodeckShaders"
 
-    def run_build(self):
-        outputs = ["revision", '{"artifactPath": "checker.pyz"}', b""]
-        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.summary)}):
-            with mock.patch.object(GALLERY["subprocess"], "check_output", side_effect=outputs):
-                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                    GALLERY["build"](self.root)
+    def run_build(self, *, checker_artifact=None, run=None):
+        outputs = ["revision"]
+        if checker_artifact is None:
+            outputs.append(json.dumps({"artifactPath": str(self.artifact)}))
+        outputs.append(b"")
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.summary)}))
+            lookup = stack.enter_context(mock.patch.object(GALLERY["subprocess"], "check_output", side_effect=outputs))
+            stack.enter_context(mock.patch.object(GALLERY["subprocess"], "run", side_effect=run))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            GALLERY["build"](self.root, checker_artifact=checker_artifact)
+        return [call.args[0] for call in lookup.call_args_list]
 
     def test_preview_warnings_allow_the_build_to_succeed(self):
         self.run_build()
@@ -132,21 +142,77 @@ class BuildSummaryTests(unittest.TestCase):
         self.assertIn("unknown indexed shaders: unlisted", content)
         self.assertNotIn("Gallery build failed", content)
 
-    def test_build_verifies_a_prepared_checker_without_downloading(self):
-        artifact = self.root / "prepared checker.pyz"
-        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.summary)}):
-            with mock.patch.object(GALLERY["subprocess"], "check_output", side_effect=["revision", b""]) as lookup:
-                with mock.patch.object(GALLERY["subprocess"], "run") as verify:
-                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                        GALLERY["build"](self.root, checker_artifact=artifact)
+    def test_build_verifies_and_uses_a_private_copy_of_either_checker(self):
+        indexed = ["aurora", "waves"]
+        self.index.write_text(json.dumps({"shaders": indexed}), encoding="utf-8")
+        for shader_id in indexed:
+            asset = self.root / "shaders" / shader_id
+            asset.mkdir(parents=True)
+            (asset / "metadata.json").write_text(json.dumps({
+                "name": shader_id, "shared": ["common", "fragment"],
+                "colors": [[0, 0, 0], [1, 1, 1]],
+            }), encoding="utf-8")
 
-        verify.assert_called_once_with(
-            [GALLERY["sys"].executable, "-I", str(self.root / "tools/checker_bootstrap.py"),
-             "verify-artifact", "--artifact", str(artifact.resolve())],
-            check=True,
-        )
-        self.assertEqual([call.args[0][0] for call in lookup.call_args_list], ["git", "git"])
-        self.assertTrue((self.root / "dist/HolodeckShaders/index.html").is_file())
+        def run(command, *, check):
+            self.assertTrue(check)
+            if command[3] == "verify-artifact":
+                staged = Path(command[-1])
+                self.assertNotEqual(staged, self.artifact)
+                self.assertEqual(staged.read_bytes(), self.artifact.read_bytes())
+                verified.append(staged)
+            else:
+                self.assertEqual(command[3], "assemble")
+                checker = Path(command[2])
+                self.assertEqual(verified, [checker])
+                output = Path(command[-1])
+                self.assertEqual(checker.parent, output.parents[2])
+                output.write_text("assembled Metal", encoding="utf-8")
+                assembled.append(command[-3])
+
+        for checker_artifact in (None, self.artifact):
+            with self.subTest(checker_artifact=checker_artifact):
+                verified = []
+                assembled = []
+                lookups = self.run_build(checker_artifact=checker_artifact, run=run)
+                prepare_commands = [command[-1] for command in lookups if command[0] != "git"]
+                self.assertEqual(prepare_commands, ["prepare"] if checker_artifact is None else [])
+                self.assertEqual(assembled, indexed)
+                self.assertEqual(len(verified), 1)
+                self.assertFalse(verified[0].exists())
+                self.assertFalse(list(self.site.rglob("*.pyz")))
+
+    def test_invalid_catalog_fields_keep_the_previous_site(self):
+        previous_page = self.site / "index.html"
+        self.site.mkdir(parents=True)
+        previous_page.write_text("previous gallery", encoding="utf-8")
+        samples = [
+            ([], r"index\.json: expected a JSON object"),
+            ({"shaders": [{}]}, r"index\.json: shaders"),
+            ({"shaders": ["aurora"], "collections": None}, r"index\.json: collections must be a list"),
+            ({"shaders": ["aurora"], "collections": [42]}, r"index\.json: collections\[0\] must be an object"),
+            ({"shaders": ["aurora"], "collections": [{}]}, r"index\.json: collections\[0\]\.name"),
+            ({"shaders": ["aurora"], "collections": [{"name": "Featured", "shaderIDs": "aurora"}]},
+             r"index\.json: collections\[0\]\.shaderIDs"),
+            ({"shaders": ["aurora"], "collections": [{"name": "Featured", "shaderIDs": ["unlisted"]}]},
+             r"index\.json: collections\[0\]\.shaderIDs"),
+        ]
+        for index, diagnostic in samples:
+            with self.subTest(index=index):
+                self.index.write_text(json.dumps(index), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    self.run_build()
+                self.assertEqual(previous_page.read_text(encoding="utf-8"), "previous gallery")
+                self.assertIn("Gallery build failed", self.summary.read_text(encoding="utf-8"))
+                self.summary.unlink()
+
+    def test_symlink_loop_writes_a_failure_summary(self):
+        artifact = self.root / "loop.pyz"
+        artifact.symlink_to(artifact.name)
+
+        with self.assertRaises(OSError):
+            self.run_build(checker_artifact=artifact)
+
+        self.assertIn("Gallery build failed", self.summary.read_text(encoding="utf-8"))
 
     def test_early_failure_writes_an_incomplete_check_summary(self):
         self.index.write_text("{", encoding="utf-8")

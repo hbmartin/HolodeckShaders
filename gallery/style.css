@@ -1,0 +1,269 @@
+:root {
+  color-scheme: dark;
+  font-family: "Avenir Next", ui-sans-serif, system-ui, sans-serif;
+  color: #f2f0f6;
+  background: #100f15;
+  font-synthesis: none;
+  --muted: #b9b5c6;
+  --border: #34313f;
+  --lavender: #d7c8ff;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+a {
+  color: inherit;
+}
+
+a:focus-visible,
+button:focus-visible {
+  outline: 2px solid var(--lavender);
+  outline-offset: 4px;
+}
+
+.container {
+  width: min(100% - 72px, 1320px);
+  margin-inline: auto;
+}
+
+.masthead {
+  border-bottom: 1px solid #292633;
+}
+
+.masthead-inner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 68px;
+}
+
+.brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 11px;
+  font-size: 1.04rem;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+  text-decoration: none;
+}
+
+.mark {
+  width: 17px;
+  height: 17px;
+  border: 1px solid #b99aff;
+  border-radius: 6px;
+  background: radial-gradient(circle at 31% 24%, #e2caff 0, #9f78fa 34%, #33214f 78%);
+  box-shadow: 0 0 16px #aa83fb4f;
+  transform: rotate(-12deg);
+}
+
+.repository {
+  color: var(--muted);
+  font-size: .88rem;
+  text-underline-offset: 4px;
+  text-decoration-color: transparent;
+}
+
+.repository:hover {
+  color: #fff;
+  text-decoration-color: currentColor;
+}
+
+.intro {
+  padding-block: 62px 42px;
+}
+
+h1 {
+  margin: 0;
+  font-size: clamp(2.7rem, 7vw, 5rem);
+  font-weight: 650;
+  letter-spacing: -0.067em;
+  line-height: 1;
+}
+
+.intro p {
+  margin: 16px 0 0;
+  color: var(--muted);
+  font-size: clamp(1rem, 2.5vw, 1.15rem);
+  line-height: 1.5;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 12px 20px;
+  margin-bottom: 24px;
+}
+
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.filters button {
+  min-height: 38px;
+  padding: 6px 15px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: #191720;
+  color: var(--muted);
+  font: inherit;
+  font-size: .84rem;
+  cursor: pointer;
+}
+
+.filters button:hover {
+  color: #fff;
+  border-color: #827591;
+}
+
+.filters button[aria-pressed="true"] {
+  background: var(--lavender);
+  color: #1c1530;
+  border-color: var(--lavender);
+  font-weight: 650;
+}
+
+.count {
+  margin: 0;
+  color: var(--muted);
+  font-size: .84rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 315px), 1fr));
+  gap: 24px;
+  padding-bottom: 56px;
+}
+
+.shader {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: #191720;
+}
+
+.preview {
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 13px 13px 0 0;
+  background: #211d2c;
+}
+
+.preview img,
+.pending {
+  width: 100%;
+  height: 100%;
+}
+
+.preview img {
+  display: block;
+  object-fit: cover;
+}
+
+.pending {
+  display: grid;
+  place-items: center;
+  background: linear-gradient(135deg, var(--first), var(--second));
+}
+
+.pending span {
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: #14101d;
+  color: #f2f0f6;
+  font-size: .78rem;
+}
+
+.details {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  padding: 17px 18px 18px;
+}
+
+.details h2 {
+  margin: 0;
+  font-size: 1.19rem;
+  letter-spacing: -0.025em;
+  line-height: 1.2;
+}
+
+.details p {
+  margin: 7px 0 20px;
+  color: var(--muted);
+  font-size: .9rem;
+  line-height: 1.55;
+}
+
+.links {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  margin-top: auto;
+  font-size: .82rem;
+}
+
+.links a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 34px;
+  color: var(--lavender);
+  text-underline-offset: 4px;
+  text-decoration-color: transparent;
+}
+
+.links a:hover {
+  color: #fff;
+  text-decoration-color: currentColor;
+}
+
+.links .download {
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid #59506e;
+  border-radius: 7px;
+  background: #252033;
+  font-family: ui-monospace, monospace;
+}
+
+@media (max-width: 660px) {
+  .container {
+    width: calc(100% - 32px);
+  }
+
+  .masthead-inner {
+    min-height: 56px;
+  }
+
+  .intro {
+    padding-block: 42px 30px;
+  }
+
+  .grid {
+    gap: 18px;
+  }
+
+  .filters button,
+  .links a {
+    min-height: 44px;
+  }
+}

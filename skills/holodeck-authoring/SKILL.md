@@ -27,6 +27,6 @@ Linux CI validates structure, provenance and CPU profiles but does not compile M
 
 Inspect rendered samples and actual animation in Holodeck. Compilation, GPU probes, visual review, and target-device performance are separate evidence. Only IDs in `index.json` enter the app catalog. Add editorially selected shaders to its ordered list and appropriate collections, then reload the folder in HolodeckMac to verify delivery limits and previews.
 
-Keep generated renders in ignored cache or explicit scratch output. Never commit previews, publication output, historical reports, or upstream cache/editor artifacts. Report reused assets, checks performed, and unavailable physical-device or minimum-OS verification accurately.
+Keep raw renders in ignored cache or explicit scratch output. For the public gallery, follow `docs/shader-gallery.md` in the selected library checkout and track the reviewed WebP stills with their provenance. Keep generated sites, app previews, historical reports, and upstream cache/editor artifacts out of Git. Report reused assets, checks performed, and unavailable physical-device or minimum-OS verification accurately.
 
 When Holodeck's managed request worker owns a checkout, follow its narrower request scope and host verification instructions. The host performs GPU tests, review, commits and publication; do not run a competing authoring workflow in its leased checkout.

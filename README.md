@@ -32,7 +32,7 @@ Checker exit codes are 0 (success), 1 (failed checks), and 2 (usage or unavailab
 
 ## Delivery and cutover
 
-Holodeck owns previews, caching, publication and delivery. See its [local library workflow](https://github.com/hbmartin/Holodeck/blob/main/docs/shader-catalog-workflow.md). Do not commit generated previews, publication output, or historical verification reports. The legacy `published` branch remains frozen; CI validates without publishing.
+Holodeck owns app previews, caching, publication and delivery. See its [local library workflow](https://github.com/hbmartin/Holodeck/blob/main/docs/shader-catalog-workflow.md). The legacy `published` branch remains frozen. The separate [web gallery](docs/shader-gallery.md) publishes reviewed WebP stills and assembled Metal sources to GitHub Pages on pushes to `main`.
 
 Authoring validation and compilation preserve raw UTF-8 assembly bytes and accept oversized sources. Holodeck enforces delivery limits of 1 MiB per assembled source, 16 MiB across indexed sources, and 2 MiB per manifest. Reload in HolodeckMac to verify delivery; rejected candidates report byte counts and limits while preserving the previous publication.
 

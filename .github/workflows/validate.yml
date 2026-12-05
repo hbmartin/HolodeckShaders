@@ -40,6 +40,10 @@ jobs:
         env:
           CHECKER_ARTIFACT: ${{ steps.checker.outputs.artifactPath }}
         run: python3 -I "$CHECKER_ARTIFACT" validate "$GITHUB_WORKSPACE" --json
+      - name: Report gallery preview warnings
+        if: github.event_name == 'pull_request' && matrix.python-version == '3.15'
+        continue-on-error: true
+        run: python3 -I tools/shader_gallery.py build
       - name: Fetch tests from the checker's exact source commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -369,9 +369,11 @@ def verify_source(pin, source, artifact):
 def parser():
     result = argparse.ArgumentParser(description=__doc__)
     commands = result.add_subparsers(dest="command", required=True)
-    for command in ("prepare", "run", "verify-source", "verify-native"):
+    for command in ("prepare", "run", "verify-artifact", "verify-source", "verify-native"):
         child = commands.add_parser(command)
         child.add_argument("--lock", type=Path, default=ROOT / "shader_checker.lock.json")
+        if command in ("verify-artifact", "verify-source"):
+            child.add_argument("--artifact", required=True, type=Path)
         if command in ("prepare", "run"):
             child.add_argument("--cache-dir", type=Path, default=ROOT / ".cache/checker")
         if command == "prepare":
@@ -380,8 +382,7 @@ def parser():
             child.add_argument("arguments", nargs=argparse.REMAINDER, help="Checker arguments after --")
         elif command == "verify-source":
             child.add_argument("--source", required=True, type=Path)
-            child.add_argument("--artifact", required=True, type=Path)
-        else:
+        elif command == "verify-native":
             child.add_argument("--tool", required=True, type=Path)
             child.add_argument("--python", type=Path, default=Path("/usr/bin/python3"))
     return result
@@ -395,6 +396,9 @@ def main(arguments=None):
             if not checker_args:
                 raise BootstrapError("Pass checker arguments after run --")
         pin = read_lock(args.lock)
+        if args.command == "verify-artifact":
+            verify_hash(args.artifact, pin)
+            return 0
         if args.command == "verify-source":
             verify_source(pin, args.source, args.artifact)
             return 0

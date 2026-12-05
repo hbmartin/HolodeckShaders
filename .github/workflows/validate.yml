@@ -62,5 +62,9 @@ jobs:
           CHECKER_ARTIFACT: ${{ steps.checker.outputs.artifactPath }}
         run: python3 -I tools/checker_bootstrap.py verify-source --source "$GITHUB_WORKSPACE/.cache/checker-source" --artifact "$CHECKER_ARTIFACT"
       - name: Build the static gallery and report preview warnings
-        if: github.event_name == 'pull_request' && matrix.python-version == '3.15'
-        run: python3 -I tools/shader_gallery.py build
+        if: >-
+          ${{ !cancelled() && steps.checker.outcome == 'success' &&
+              github.event_name == 'pull_request' && matrix.python-version == '3.15' }}
+        env:
+          CHECKER_ARTIFACT: ${{ steps.checker.outputs.artifactPath }}
+        run: python3 -I tools/shader_gallery.py build --checker-artifact "$CHECKER_ARTIFACT"

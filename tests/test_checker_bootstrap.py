@@ -135,6 +135,24 @@ else:
         self.assertIn("https://github.com/hbmartin/HolodeckShaderCheck/releases/download/v1.1.0/holodeck-shader-check-1.1.0.pyz", curl)
         self.assertEqual(len(list(self.cache.iterdir())), 1)
 
+    def test_verify_artifact_checks_the_lock_without_download_or_execution(self):
+        args = ("verify-artifact", "--lock", str(self.lock), "--artifact", str(self.artifact))
+        result = self.cli(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        self.artifact.write_bytes(b"modified artifact")
+        result = self.cli(*args)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("Checker artifact SHA-256 does not match the lock", result.stderr)
+
+        self.artifact.unlink()
+        result = self.cli(*args)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn(str(self.artifact), result.stderr)
+
+        self.assertFalse(Path(self.env["BOOTSTRAP_CURL_ARGUMENTS"]).exists())
+        self.assertFalse(self.marker.exists())
+
     def test_retry_notices_are_preserved_without_progress(self):
         self.env["BOOTSTRAP_DOWNLOAD_RETRY"] = "1"
         result = self.prepare()

@@ -22,20 +22,25 @@ def read_json(path):
 
 def render(root, index, args):
     preview_times = read_json(root / "gallery/preview-times.json")
-    shader_ids = list(dict.fromkeys(args.shader or index["shaders"]))
-    unknown = (set(shader_ids) | set(preview_times)) - set(index["shaders"])
+    requested = set(args.shader or [])
+    indexed = index["shaders"]
+    unknown = (requested | set(preview_times)) - set(indexed)
     if unknown:
         raise ValueError(f"Unknown indexed shader: {', '.join(sorted(unknown))}")
     for shader_id, time in preview_times.items():
         if type(time) not in (int, float) or not math.isfinite(time) or time < 0:
             raise ValueError(f"Invalid preview timestamp for {shader_id}: {time}")
 
+    shader_ids = [shader_id for shader_id in indexed if not requested or shader_id in requested]
+    installed_tool = shutil.which("holodeck-shader-tool")
+    if installed_tool is None:
+        raise ValueError("Install holodeck-shader-tool and its matching resource bundle on PATH")
     encoder = shutil.which("cwebp")
     if encoder is None:
         raise ValueError("Install cwebp (brew install webp) to render gallery stills")
 
-    python = str(args.python)
-    tool = str(args.shader_tool)
+    python = str(Path(sys.executable).absolute())
+    tool = str(Path(installed_tool).absolute())
     subprocess.run(
         [python, "-I", str(root / "tools/checker_bootstrap.py"),
          "verify-native", "--tool", tool, "--python", python],
@@ -202,30 +207,21 @@ def build(root, index):
     print(f"Built {len(cards)} shader cards in {destination}")
 
 
-def absolute_path(value):
-    path = Path(value)
-    if not path.is_absolute():
-        raise argparse.ArgumentTypeError("expected an absolute path")
-    return path
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--library-root", required=True, type=absolute_path)
     subcommands = parser.add_subparsers(dest="command", required=True)
     render_command = subcommands.add_parser("render", help="render local WebP stills")
-    render_command.add_argument("--shader-tool", required=True, type=absolute_path)
-    render_command.add_argument("--python", required=True, type=absolute_path)
     render_command.add_argument("--shader", action="append", help="render only this indexed ID (repeatable)")
     subcommands.add_parser("build", help="generate the static gallery in dist/HolodeckShaders")
     args = parser.parse_args()
 
+    root = Path(__file__).resolve().parents[1]
     try:
-        index = read_json(args.library_root / "index.json")
+        index = read_json(root / "index.json")
         if args.command == "render":
-            render(args.library_root, index, args)
+            render(root, index, args)
         else:
-            build(args.library_root, index)
+            build(root, index)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"shader gallery: {error}\n")
 

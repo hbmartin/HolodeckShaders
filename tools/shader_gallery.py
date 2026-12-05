@@ -41,10 +41,10 @@ def timestamp_object(pairs):
     return values
 
 
-def read_preview_config(path, *, object_hook=unique_object, parse_int=int):
+def read_preview_config(path, *, object_pairs_hook=unique_object, parse_int=int):
     try:
         config = json.loads(
-            path.read_text(encoding="utf-8"), object_pairs_hook=object_hook, parse_int=parse_int,
+            path.read_text(encoding="utf-8"), object_pairs_hook=object_pairs_hook, parse_int=parse_int,
         )
         if not isinstance(config, dict):
             raise ValueError("expected a JSON object")
@@ -61,7 +61,7 @@ def read_preview_times(gallery, indexed, *, warn=None):
     path = gallery / "preview-times.json"
     # The native renderer consumes floating-point seconds. Parsing numbers this way
     # also lets the build diagnose arbitrarily large integers one entry at a time.
-    times = read_preview_config(path, object_hook=timestamp_object, parse_int=float)
+    times = read_preview_config(path, object_pairs_hook=timestamp_object, parse_int=float)
     unknown = set(times) - set(indexed)
     if unknown:
         message = f"{path.name}: unknown indexed shaders: {', '.join(sorted(unknown))}"
@@ -99,21 +99,21 @@ def file_hash(path):
 
 def render(root, index, args):
     gallery = root / "gallery"
-    requested = set(args.shader or [])
     indexed = index["shaders"]
+    requested = set(args.shader or indexed)
     preview_times = read_preview_times(gallery, indexed)
     unknown = requested - set(indexed)
     if unknown:
         raise ValueError(f"Unknown indexed shader: {', '.join(sorted(unknown))}")
+    shader_ids = [shader_id for shader_id in indexed if shader_id in requested]
     try:
         provenance = read_provenance(gallery)
     except ValueError as error:
-        if requested:
+        if len(shader_ids) != len(indexed):
             raise ValueError(f"{error}. Run render without --shader to rebuild preview provenance.") from error
         warn(f"{error}. Rebuilding preview provenance with a full render.")
         provenance = {}
 
-    shader_ids = [shader_id for shader_id in indexed if not requested or shader_id in requested]
     installed_tool = shutil.which("holodeck-shader-tool")
     if installed_tool is None:
         raise ValueError("Install holodeck-shader-tool and its matching resource bundle on PATH")
@@ -301,28 +301,42 @@ def uncommitted_inputs(root, metadata_by_id):
     )
 
 
-def write_warning_summary(warnings):
+def write_warning_summary(warnings, *, failed=False):
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
         return
+    sections = []
+    if failed:
+        sections.append("Gallery build failed. The preview check was incomplete. See the step log for details.")
     if warnings:
-        result = "<pre>" + html.escape("\n".join(warnings)) + "</pre>"
-    else:
-        result = "No gallery warnings."
+        sections.append("<pre>" + html.escape("\n".join(warnings)) + "</pre>")
+    elif not failed:
+        sections.append("No gallery warnings.")
+    result = "\n\n".join(sections)
     try:
         with Path(summary_path).open("a", encoding="utf-8") as summary:
             summary.write(f"### Shader gallery preview check\n\n{result}\n\n")
-    except OSError as error:
+    except (OSError, UnicodeError) as error:
         warn(f"Could not write the GitHub Actions summary: {error}")
 
 
-def build(root, index):
+def build(root):
     warnings = []
 
     def build_warning(message):
         warn(message)
         warnings.append(message)
 
+    failed = True
+    try:
+        index = read_json(root / "index.json")
+        build_site(root, index, build_warning)
+        failed = False
+    finally:
+        write_warning_summary(warnings, failed=failed)
+
+
+def build_site(root, index, build_warning):
     revision = subprocess.check_output(
         ["git", "-C", str(root), "rev-parse", "HEAD"], text=True,
     ).strip()
@@ -392,7 +406,6 @@ def build(root, index):
             shutil.rmtree(destination)
         site.replace(destination)
 
-    write_warning_summary(warnings)
     print(f"Built {len(cards)} shader cards in {destination}")
 
 
@@ -406,11 +419,10 @@ def main():
 
     root = Path(__file__).resolve().parents[1]
     try:
-        index = read_json(root / "index.json")
         if args.command == "render":
-            render(root, index, args)
+            render(root, read_json(root / "index.json"), args)
         else:
-            build(root, index)
+            build(root)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"shader gallery: {error}\n")
 

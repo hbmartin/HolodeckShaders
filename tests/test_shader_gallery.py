@@ -103,6 +103,56 @@ class PreviewProvenanceTests(unittest.TestCase):
             self.assertIn("aurora: unexpected &lt;/pre&gt; &amp; more", content)
 
 
+class BuildSummaryTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.index = self.root / "index.json"
+        self.index.write_text('{"shaders": []}', encoding="utf-8")
+        self.gallery = self.root / "gallery"
+        self.gallery.mkdir()
+        (self.gallery / "preview-times.json").write_text('{"unlisted": 3}', encoding="utf-8")
+        (self.gallery / "style.css").write_text("body {}", encoding="utf-8")
+        (self.gallery / "gallery.js").write_text("", encoding="utf-8")
+        self.summary = self.root / "step-summary.md"
+
+    def run_build(self):
+        outputs = ["revision", '{"artifactPath": "checker.pyz"}', b""]
+        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.summary)}):
+            with mock.patch.object(GALLERY["subprocess"], "check_output", side_effect=outputs):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    GALLERY["build"](self.root)
+
+    def test_preview_warnings_allow_the_build_to_succeed(self):
+        self.run_build()
+
+        self.assertTrue((self.root / "dist/HolodeckShaders/index.html").is_file())
+        content = self.summary.read_text(encoding="utf-8")
+        self.assertIn("unknown indexed shaders: unlisted", content)
+        self.assertNotIn("Gallery build failed", content)
+
+    def test_early_failure_writes_an_incomplete_check_summary(self):
+        self.index.write_text("{", encoding="utf-8")
+
+        with self.assertRaises(json.JSONDecodeError):
+            self.run_build()
+
+        content = self.summary.read_text(encoding="utf-8")
+        self.assertIn("Gallery build failed. The preview check was incomplete.", content)
+        self.assertNotIn("No gallery warnings.", content)
+
+    def test_late_failure_keeps_collected_warnings_in_summary(self):
+        (self.gallery / "style.css").unlink()
+
+        with self.assertRaisesRegex(FileNotFoundError, r"style\.css"):
+            self.run_build()
+
+        content = self.summary.read_text(encoding="utf-8")
+        self.assertIn("Gallery build failed. The preview check was incomplete.", content)
+        self.assertIn("unknown indexed shaders: unlisted", content)
+
+
 class RenderRecoveryTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -115,7 +165,7 @@ class RenderRecoveryTests(unittest.TestCase):
         self.manifest.write_text("{", encoding="utf-8")
         self.preview = gallery / "previews/aurora.webp"
         self.preview.write_bytes(b"old still")
-        self.index = {"shaders": ["aurora"]}
+        self.index = {"shaders": ["aurora", "waves"]}
         self.render = GALLERY["render"]
 
     def run_render(self, selected=None, *, omit_source=False):
@@ -134,13 +184,22 @@ class RenderRecoveryTests(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     self.render(self.root, self.index, SimpleNamespace(shader=selected))
 
+    def assert_provenance_rebuilt(self):
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.assertEqual(set(manifest), set(self.index["shaders"]))
+        for shader_id, record in manifest.items():
+            preview = self.preview.with_name(f"{shader_id}.webp")
+            self.assertEqual(preview.read_bytes(), b"encoded still")
+            self.assertEqual(record["previewSha256"], GALLERY["file_hash"](preview))
+            self.assertEqual(record["timeSeconds"], GALLERY["DEFAULT_TIME"])
+
     def test_full_render_rebuilds_corrupt_provenance(self):
         self.run_render()
+        self.assert_provenance_rebuilt()
 
-        self.assertEqual(self.preview.read_bytes(), b"encoded still")
-        record = json.loads(self.manifest.read_text(encoding="utf-8"))["aurora"]
-        self.assertEqual(record["previewSha256"], GALLERY["file_hash"](self.preview))
-        self.assertEqual(record["timeSeconds"], GALLERY["DEFAULT_TIME"])
+    def test_explicit_full_selection_rebuilds_corrupt_provenance(self):
+        self.run_render(["waves", "aurora"])
+        self.assert_provenance_rebuilt()
 
     def test_partial_render_leaves_corrupt_provenance_intact(self):
         with self.assertRaisesRegex(ValueError, "without --shader"):

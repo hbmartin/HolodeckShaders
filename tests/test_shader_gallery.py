@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -103,6 +104,23 @@ class PreviewProvenanceTests(unittest.TestCase):
             self.assertIn("aurora: unexpected &lt;/pre&gt; &amp; more", content)
 
 
+class MarkupTests(unittest.TestCase):
+    def test_escapes_shader_ids_and_links_in_attributes(self):
+        shader_id = 'Example "A" & B'
+        escaped_id = "Example &quot;A&quot; &amp; B"
+        card = GALLERY["card"]({"name": "Example"}, shader_id, True, "revision")
+        page = GALLERY["page"]({"shaders": [shader_id]}, [card])
+
+        self.assertIn(f'id="{escaped_id}"', page)
+        self.assertIn(f'data-shaders="{escaped_id}"', page)
+        self.assertIn(f'src="previews/{escaped_id}.webp"', page)
+        self.assertIn(f'href="sources/{escaped_id}.metal"', page)
+        self.assertIn(
+            f'href="https://github.com/hbmartin/HolodeckShaders/blob/revision/shaders/{escaped_id}/body.metal"',
+            page,
+        )
+
+
 class BuildSummaryTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -144,7 +162,10 @@ class BuildSummaryTests(unittest.TestCase):
 
     def test_build_verifies_and_uses_a_private_copy_of_either_checker(self):
         indexed = ["aurora", "waves"]
-        self.index.write_text(json.dumps({"shaders": indexed}), encoding="utf-8")
+        self.index.write_text(json.dumps({
+            "shaders": ["aurora", "aurora", "waves"],
+            "collections": [{"name": "Featured", "shaderIDs": ["waves", "aurora", "waves"]}],
+        }), encoding="utf-8")
         for shader_id in indexed:
             asset = self.root / "shaders" / shader_id
             asset.mkdir(parents=True)
@@ -157,6 +178,10 @@ class BuildSummaryTests(unittest.TestCase):
             self.assertTrue(check)
             if command[3] == "verify-artifact":
                 staged = Path(command[-1])
+                self.assertEqual(command, [
+                    sys.executable, "-I", str(self.root / "tools/checker_bootstrap.py"),
+                    "verify-artifact", "--artifact", str(staged),
+                ])
                 self.assertNotEqual(staged, self.artifact)
                 self.assertEqual(staged.read_bytes(), self.artifact.read_bytes())
                 verified.append(staged)
@@ -164,10 +189,14 @@ class BuildSummaryTests(unittest.TestCase):
                 self.assertEqual(command[3], "assemble")
                 checker = Path(command[2])
                 self.assertEqual(verified, [checker])
-                output = Path(command[-1])
-                self.assertEqual(checker.parent, output.parents[2])
+                shader_id = command[6]
+                output = checker.parent / "site/sources" / f"{shader_id}.metal"
+                self.assertEqual(command, [
+                    sys.executable, "-I", str(checker), "assemble", str(self.root), "shader", shader_id,
+                    "--output", str(output),
+                ])
                 output.write_text("assembled Metal", encoding="utf-8")
-                assembled.append(command[-3])
+                assembled.append(shader_id)
 
         for checker_artifact in (None, self.artifact):
             with self.subTest(checker_artifact=checker_artifact):
@@ -180,6 +209,26 @@ class BuildSummaryTests(unittest.TestCase):
                 self.assertEqual(len(verified), 1)
                 self.assertFalse(verified[0].exists())
                 self.assertFalse(list(self.site.rglob("*.pyz")))
+                page = (self.site / "index.html").read_text(encoding="utf-8")
+                self.assertEqual(page.count('id="aurora"'), 1)
+                self.assertIn('data-shaders="aurora waves"', page)
+                self.assertIn('data-shaders="waves aurora"', page)
+                summary = self.summary.read_text(encoding="utf-8")
+                self.assertIn("index.json: shaders[1]: duplicate shader ID &#x27;aurora&#x27;", summary)
+                self.assertIn("index.json: collections[0].shaderIDs[2]: duplicate shader ID &#x27;waves&#x27;", summary)
+                self.summary.unlink()
+
+    def test_checker_verification_failure_names_the_original_file(self):
+        def reject(command, *, check):
+            raise GALLERY["subprocess"].CalledProcessError(2, command)
+
+        for checker_artifact, origin in ((None, "the prepared cache"), (self.artifact, "--checker-artifact")):
+            with self.subTest(origin=origin):
+                with self.assertRaises(ValueError) as caught:
+                    self.run_build(checker_artifact=checker_artifact, run=reject)
+                self.assertIn(f"checker from {origin}: {self.artifact}", str(caught.exception))
+                self.assertIn("Gallery build failed", self.summary.read_text(encoding="utf-8"))
+                self.summary.unlink()
 
     def test_invalid_catalog_fields_keep_the_previous_site(self):
         previous_page = self.site / "index.html"
@@ -187,7 +236,13 @@ class BuildSummaryTests(unittest.TestCase):
         previous_page.write_text("previous gallery", encoding="utf-8")
         samples = [
             ([], r"index\.json: expected a JSON object"),
-            ({"shaders": [{}]}, r"index\.json: shaders"),
+            ({"shaders": [{}]}, r"index\.json: shaders\[0\]"),
+            ({"shaders": [""]}, r"index\.json: shaders\[0\]"),
+            ({"shaders": ["  "]}, r"index\.json: shaders\[0\]"),
+            ({"shaders": ["aurora wave"]}, r"index\.json: shaders\[0\]"),
+            ({"shaders": ["Aurora"]}, r"index\.json: shaders\[0\]"),
+            ({"shaders": ["aurora--wave"]}, r"index\.json: shaders\[0\]"),
+            ({"shaders": ["a" * 101]}, r"index\.json: shaders\[0\]"),
             ({"shaders": ["aurora"], "collections": None}, r"index\.json: collections must be a list"),
             ({"shaders": ["aurora"], "collections": [42]}, r"index\.json: collections\[0\] must be an object"),
             ({"shaders": ["aurora"], "collections": [{}]}, r"index\.json: collections\[0\]\.name"),
@@ -204,6 +259,27 @@ class BuildSummaryTests(unittest.TestCase):
                 self.assertEqual(previous_page.read_text(encoding="utf-8"), "previous gallery")
                 self.assertIn("Gallery build failed", self.summary.read_text(encoding="utf-8"))
                 self.summary.unlink()
+
+    def test_render_uses_the_shared_catalog_reader(self):
+        main = GALLERY["main"]
+        render = mock.Mock()
+        fixture = {"__file__": str(self.root / "tools/shader_gallery.py"), "render": render}
+        with mock.patch.dict(main.__globals__, fixture):
+            with mock.patch.object(sys, "argv", ["shader_gallery.py", "render"]):
+                with contextlib.redirect_stderr(io.StringIO()) as diagnostic:
+                    self.index.write_text('{"shaders": ["aurora wave"]}', encoding="utf-8")
+                    with self.assertRaises(SystemExit) as caught:
+                        main()
+                    self.assertEqual(caught.exception.code, 1)
+                    self.assertIn("shader gallery: index.json: shaders[0]", diagnostic.getvalue())
+                    render.assert_not_called()
+
+                    self.index.write_text('{"shaders": ["aurora", "aurora", "waves"]}', encoding="utf-8")
+                    main()
+                    self.assertIn("index.json: shaders[1]: duplicate shader ID 'aurora'", diagnostic.getvalue())
+
+        render.assert_called_once()
+        self.assertEqual(render.call_args.args[1]["shaders"], ["aurora", "waves"])
 
     def test_symlink_loop_writes_a_failure_summary(self):
         artifact = self.root / "loop.pyz"

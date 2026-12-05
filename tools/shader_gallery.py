@@ -19,6 +19,7 @@ DEFAULT_TIME = 3
 MAX_METAL_TIME = 3.4028234663852886e38
 PROVENANCE_FILENAME = "preview-provenance.json"
 DUPLICATE_TIMESTAMP = object()
+SHADER_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 
 def read_json(path):
@@ -189,10 +190,13 @@ def render(root, index, args):
 def card(metadata, shader_id, has_preview, revision):
     name = html.escape(metadata["name"])
     description = html.escape(metadata.get("description", ""))
-    source_url = f"{REPOSITORY}/blob/{revision}/shaders/{shader_id}/body.metal"
+    id_attr = html.escape(shader_id, quote=True)
+    source_url = html.escape(f"{REPOSITORY}/blob/{revision}/shaders/{shader_id}/body.metal", quote=True)
+    download_url = html.escape(f"sources/{shader_id}.metal", quote=True)
     if has_preview:
+        preview_url = html.escape(f"previews/{shader_id}.webp", quote=True)
         preview = (
-            f'<img src="previews/{shader_id}.webp" alt="" width="{WIDTH}" height="{HEIGHT}" '
+            f'<img src="{preview_url}" alt="" width="{WIDTH}" height="{HEIGHT}" '
             'loading="lazy" decoding="async">'
         )
     else:
@@ -204,13 +208,13 @@ def card(metadata, shader_id, has_preview, revision):
             '<span>Preview pending</span></div>'
         )
 
-    return f"""      <article class="shader" id="{shader_id}">
+    return f"""      <article class="shader" id="{id_attr}">
         <div class="preview">{preview}</div>
         <div class="details">
           <h2>{name}</h2>
           <p>{description}</p>
           <div class="links">
-            <a class="download" href="sources/{shader_id}.metal" download
+            <a class="download" href="{download_url}" download
                aria-label="Download {name} Metal source"><span aria-hidden="true">↓</span> .metal</a>
             <a href="{source_url}" aria-label="View {name} shader body on GitHub">View shader body</a>
           </div>
@@ -224,7 +228,7 @@ def page(index, cards):
                        for collection in index.get("collections", []))
     filters = "\n".join(
         f'        <button type="button" aria-pressed="{str(position == 0).lower()}" '
-        f'data-shaders="{" ".join(shader_ids)}">{html.escape(name)}</button>'
+        f'data-shaders="{html.escape(" ".join(shader_ids), quote=True)}">{html.escape(name)}</button>'
         for position, (name, shader_ids) in enumerate(collections)
     )
     card_markup = "\n".join(cards)
@@ -323,17 +327,34 @@ def write_warning_summary(warnings, *, failed=False):
         warn(f"Could not write the GitHub Actions summary: {error}")
 
 
-def read_gallery_index(path):
+def deduplicate_shader_ids(shader_ids, field, report_warning):
+    unique = []
+    seen = set()
+    for position, shader_id in enumerate(shader_ids):
+        if shader_id in seen:
+            report_warning(f"{field}[{position}]: duplicate shader ID {shader_id!r}. Keeping the first occurrence.")
+            continue
+        seen.add(shader_id)
+        unique.append(shader_id)
+    return unique
+
+
+def read_gallery_index(path, *, report_warning=warn):
     index = read_json(path)
     if not isinstance(index, dict):
         raise ValueError(f"{path.name}: expected a JSON object")
 
     shader_ids = index.get("shaders")
-    if not isinstance(shader_ids, list) or any(
-        not isinstance(shader_id, str) or not shader_id for shader_id in shader_ids
-    ):
+    if not isinstance(shader_ids, list):
         raise ValueError(f"{path.name}: shaders must be a list of shader IDs")
-    indexed = set(shader_ids)
+    for position, shader_id in enumerate(shader_ids):
+        if not isinstance(shader_id, str) or len(shader_id) > 100 or not SHADER_ID_PATTERN.fullmatch(shader_id):
+            raise ValueError(
+                f"{path.name}: shaders[{position}] must be a lowercase hyphen-separated shader ID"
+                f" of at most 100 characters, got {shader_id!r}"
+            )
+    index["shaders"] = deduplicate_shader_ids(shader_ids, f"{path.name}: shaders", report_warning)
+    indexed = set(index["shaders"])
 
     collections = index.get("collections", [])
     if not isinstance(collections, list):
@@ -350,6 +371,7 @@ def read_gallery_index(path):
             not isinstance(shader_id, str) or shader_id not in indexed for shader_id in members
         ):
             raise ValueError(f"{entry}.shaderIDs must be a nonempty list of indexed shader IDs")
+        collection["shaderIDs"] = deduplicate_shader_ids(members, f"{entry}.shaderIDs", report_warning)
 
     return index
 
@@ -363,7 +385,7 @@ def build(root, *, checker_artifact=None):
 
     failed = True
     try:
-        index = read_gallery_index(root / "index.json")
+        index = read_gallery_index(root / "index.json", report_warning=build_warning)
         build_site(root, index, build_warning, checker_artifact)
         failed = False
     finally:
@@ -403,9 +425,15 @@ def build_site(root, index, build_warning, checker_artifact):
         if checker_artifact is None:
             prepared = subprocess.check_output([*bootstrap, "prepare"], text=True)
             checker_artifact = Path(json.loads(prepared)["artifactPath"])
+            checker_origin = "the prepared cache"
+        else:
+            checker_origin = "--checker-artifact"
         checker = scratch / "checker.pyz"
         shutil.copyfile(checker_artifact, checker)
-        subprocess.run([*bootstrap, "verify-artifact", "--artifact", str(checker)], check=True)
+        try:
+            subprocess.run([*bootstrap, "verify-artifact", "--artifact", str(checker)], check=True)
+        except subprocess.CalledProcessError as error:
+            raise ValueError(f"Could not verify checker from {checker_origin}: {checker_artifact}") from error
 
         site = scratch / "site"
         sources = site / "sources"
@@ -459,7 +487,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     try:
         if args.command == "render":
-            render(root, read_json(root / "index.json"), args)
+            render(root, read_gallery_index(root / "index.json"), args)
         else:
             build(root, checker_artifact=args.checker_artifact)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

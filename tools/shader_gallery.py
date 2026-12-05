@@ -1,10 +1,11 @@
 """Render reviewed gallery stills and build a static site from the indexed library."""
 
 import argparse
+import hashlib
 import html
 import json
-import math
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -14,22 +15,72 @@ import tempfile
 REPOSITORY = "https://github.com/hbmartin/HolodeckShaders"
 WIDTH, HEIGHT = 960, 540
 DEFAULT_TIME = 3
+MAX_METAL_TIME = 3.4028234663852886e38
+PROVENANCE_FILENAME = "preview-provenance.json"
 
 
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def unique_object(pairs):
+    values = {}
+    for key, value in pairs:
+        if key in values:
+            raise ValueError(f"duplicate key {key!r}")
+        values[key] = value
+    return values
+
+
+def read_preview_config(path):
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+        if not isinstance(config, dict):
+            raise ValueError("expected a JSON object")
+    except ValueError as error:
+        raise ValueError(f"{path.name}: {error}") from error
+    return config
+
+
+def valid_timestamp(value):
+    return type(value) in (int, float) and 0 <= value <= MAX_METAL_TIME
+
+
+def read_preview_times(gallery, indexed):
+    path = gallery / "preview-times.json"
+    times = read_preview_config(path)
+    unknown = set(times) - set(indexed)
+    if unknown:
+        raise ValueError(f"{path.name}: unknown indexed shaders: {', '.join(sorted(unknown))}")
+    for shader_id, time in times.items():
+        if not valid_timestamp(time):
+            raise ValueError(
+                f"{path.name}: timestamp for {shader_id!r} must be a nonnegative number "
+                "within the finite Metal float range"
+            )
+    return times
+
+
+def read_provenance(gallery):
+    try:
+        return read_preview_config(gallery / PROVENANCE_FILENAME)
+    except FileNotFoundError:
+        return {}
+
+
+def source_hash(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def render(root, index, args):
-    preview_times = read_json(root / "gallery/preview-times.json")
+    gallery = root / "gallery"
     requested = set(args.shader or [])
     indexed = index["shaders"]
-    unknown = (requested | set(preview_times)) - set(indexed)
+    preview_times = read_preview_times(gallery, indexed)
+    provenance = read_provenance(gallery)
+    unknown = requested - set(indexed)
     if unknown:
         raise ValueError(f"Unknown indexed shader: {', '.join(sorted(unknown))}")
-    for shader_id, time in preview_times.items():
-        if type(time) not in (int, float) or not math.isfinite(time) or time < 0:
-            raise ValueError(f"Invalid preview timestamp for {shader_id}: {time}")
 
     shader_ids = [shader_id for shader_id in indexed if not requested or shader_id in requested]
     installed_tool = shutil.which("holodeck-shader-tool")
@@ -41,6 +92,7 @@ def render(root, index, args):
 
     python = str(Path(sys.executable).absolute())
     tool = str(Path(installed_tool).absolute())
+    print(f"Using Holodeck shader tool: {tool}", flush=True)
     subprocess.run(
         [python, "-I", str(root / "tools/checker_bootstrap.py"),
          "verify-native", "--tool", tool, "--python", python],
@@ -53,7 +105,7 @@ def render(root, index, args):
 
     cache = root / ".cache/gallery"
     cache.mkdir(parents=True, exist_ok=True)
-    previews = root / "gallery/previews"
+    previews = gallery / "previews"
     with tempfile.TemporaryDirectory(dir=cache) as directory:
         scratch = Path(directory)
         for shader_id in shader_ids:
@@ -73,10 +125,23 @@ def render(root, index, args):
                 check=True,
             )
 
+            provenance[shader_id] = {
+                "sourceSha256": source_hash(rendered / "source.metal"),
+                "timeSeconds": time,
+            }
+
+        staged_manifest = scratch / PROVENANCE_FILENAME
+        staged_manifest.write_text(
+            json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+        )
         previews.mkdir(parents=True, exist_ok=True)
         for shader_id in shader_ids:
             filename = f"{shader_id}.webp"
-            (scratch / filename).replace(previews / filename)
+            staged = scratch / filename
+            existing = previews / filename
+            if not existing.is_file() or staged.read_bytes() != existing.read_bytes():
+                staged.replace(existing)
+        staged_manifest.replace(gallery / PROVENANCE_FILENAME)
 
     print(f"Rendered {len(shader_ids)} gallery stills in {previews}")
 
@@ -107,7 +172,7 @@ def card(metadata, shader_id, has_preview, revision):
           <div class="links">
             <a class="download" href="sources/{shader_id}.metal" download
                aria-label="Download {name} Metal source"><span aria-hidden="true">↓</span> .metal</a>
-            <a href="{source_url}" aria-label="View {name} on GitHub">View source</a>
+            <a href="{source_url}" aria-label="View {name} shader body on GitHub">View shader body</a>
           </div>
         </div>
       </article>"""
@@ -163,16 +228,54 @@ def page(index, cards):
 """
 
 
+def warn(message):
+    print(f"shader gallery warning: {message}", file=sys.stderr)
+
+
+def warn_if_stale(shader_id, assembled, record, expected_time):
+    record = record if isinstance(record, dict) else {}
+    digest = record.get("sourceSha256")
+    time = record.get("timeSeconds")
+    if (
+        not isinstance(digest, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", digest)
+        or not valid_timestamp(time)
+    ):
+        warn(f"{shader_id}: preview provenance is missing or invalid. Rerender the still.")
+    elif digest != source_hash(assembled):
+        warn(f"{shader_id}: preview source differs from the download. Rerender the still.")
+    elif expected_time is not None and time != expected_time:
+        warn(f"{shader_id}: preview timestamp changed. Rerender the still.")
+
+
 def build(root, index):
     revision = subprocess.check_output(
         ["git", "-C", str(root), "rev-parse", "HEAD"], text=True,
     ).strip()
+    dirty = subprocess.check_output(
+        ["git", "-C", str(root), "status", "--porcelain=v1", "--untracked-files=all", "--",
+         "shaders", "shared", "index.json", "shader_checker.lock.json"],
+    )
+    if dirty:
+        warn(f"Local shader inputs have uncommitted changes. Shader body links reference {revision}.")
+
     prepared = subprocess.check_output(
         [sys.executable, "-I", str(root / "tools/checker_bootstrap.py"), "prepare"],
         text=True,
     )
     checker = json.loads(prepared)["artifactPath"]
     gallery = root / "gallery"
+    try:
+        preview_times = read_preview_times(gallery, index["shaders"])
+    except (OSError, ValueError) as error:
+        warn(f"{error}. Skipping preview timestamp comparisons.")
+        preview_times = None
+    try:
+        provenance = read_provenance(gallery)
+    except (OSError, ValueError) as error:
+        warn(f"Cannot read preview provenance: {error}")
+        provenance = {}
+
     destination = root / "dist/HolodeckShaders"
     destination.parent.mkdir(exist_ok=True)
 
@@ -185,14 +288,17 @@ def build(root, index):
         cards = []
 
         for shader_id in index["shaders"]:
+            assembled = sources / f"{shader_id}.metal"
             subprocess.run(
                 [sys.executable, "-I", checker, "assemble", str(root), "shader", shader_id,
-                 "--output", str(sources / f"{shader_id}.metal")],
+                 "--output", str(assembled)],
                 check=True,
             )
             preview = gallery / "previews" / f"{shader_id}.webp"
             has_preview = preview.is_file()
             if has_preview:
+                time = None if preview_times is None else preview_times.get(shader_id, DEFAULT_TIME)
+                warn_if_stale(shader_id, assembled, provenance.get(shader_id), time)
                 shutil.copyfile(preview, previews / preview.name)
             metadata = read_json(root / "shaders" / shader_id / "metadata.json")
             cards.append(card(metadata, shader_id, has_preview, revision))

@@ -1,0 +1,102 @@
+{
+  "apollonian-twist": {
+    "sourceSha256": "15efbb690d61896ec8a3b255f4c74abf4e95188f1c70de326a3ae7ae0ae48d1a",
+    "timeSeconds": 3
+  },
+  "aurora": {
+    "sourceSha256": "b7786d5b6982c3517c2b95efe3685e1bb49676ca5b2c43920aca0a9dc33e45a6",
+    "timeSeconds": 3
+  },
+  "brushed-gold": {
+    "sourceSha256": "c02ea6cfebd35a04a87502c21ffa881393ee9acff48cd84e79a7a3c83de9cdec",
+    "timeSeconds": 3
+  },
+  "chrome": {
+    "sourceSha256": "3147a33c80d3972de5f6bfa1bf4c8c6c9793c7689005127f1d3019c6c89d55ab",
+    "timeSeconds": 3
+  },
+  "dramamine-sunset": {
+    "sourceSha256": "45aec194ad45e2f55d4c1eaf853c75f0502de2fdd90bd8a6eea209aa400d10a9",
+    "timeSeconds": 3
+  },
+  "ember-drift": {
+    "sourceSha256": "79ddc6401412ee63346bbcbd946edbe9f2645bb0bb648f7d09879b92e4715253",
+    "timeSeconds": 3
+  },
+  "evening-and-morning": {
+    "sourceSha256": "9e84b08c2c5d1ee9595c5ccddd56c4beb019dc5d58fc3a10bab0e25f70a6cc1f",
+    "timeSeconds": 3
+  },
+  "fireworks": {
+    "sourceSha256": "b3f6809468a957612ba03f2b941c801c43566d34590b07bd05a862c6f3d92017",
+    "timeSeconds": 5
+  },
+  "force-shield": {
+    "sourceSha256": "d4e8b241cc1748b64202d9f46a7d4b6286ee1f340326d8f1b1b0f4f865921ab9",
+    "timeSeconds": 3
+  },
+  "green-caresses": {
+    "sourceSha256": "098d1c9db85b566725e873fbb018a9fe9b4c1f5977273c93da30ed5ad12fa8c4",
+    "timeSeconds": 3
+  },
+  "holodeck-grid": {
+    "sourceSha256": "1b718b2b467288727711c0bfbc6c528479a287ef2b4108155de78863d1479e02",
+    "timeSeconds": 3
+  },
+  "iridescent": {
+    "sourceSha256": "62a0a7c0878c228dae9cea8bfe050ce59f0f1bb78d74587beddab2034673eb20",
+    "timeSeconds": 3
+  },
+  "kaleidoscope": {
+    "sourceSha256": "4507168d3e1b34b1ba01870ae14b6443ba0f025f8cff655b04cd6ee1d0e529e4",
+    "timeSeconds": 3
+  },
+  "light-grid": {
+    "sourceSha256": "0bec1a50a44ca4a9603ef59fb32be0cfcf1c24072b8dc2a40f5cc787bdb94ff7",
+    "timeSeconds": 3
+  },
+  "matrix-corridor": {
+    "sourceSha256": "e96d2d4dea7927f7df0537242aa240c1dac8425b5e962d664e66765e885e8539",
+    "timeSeconds": 7
+  },
+  "mutara-veil": {
+    "sourceSha256": "6e77f57e18ec1433e29b9fdc847e71f7065b4e27ac94b48695c165d6c6ebd470",
+    "timeSeconds": 3
+  },
+  "orange-flow": {
+    "sourceSha256": "8e584a27993eca2b1e2787a33080bdad96f531262fd12c4ef9467801eeb75ffd",
+    "timeSeconds": 3
+  },
+  "plasma": {
+    "sourceSha256": "35068fb2e218fe72f185183d13eaf9c4938983628299d57c4762dfbbade04656",
+    "timeSeconds": 3
+  },
+  "prismatic-meadow": {
+    "sourceSha256": "0784ad1b7afe7fa56dcc9e3997fc1faad1d9b7292501758ea3b90847d61eb7c8",
+    "timeSeconds": 3
+  },
+  "side-view-of-the-ocean": {
+    "sourceSha256": "f45b3d87e0d6dd7b764f92656a013b4801d01d8e7176452f43dd3b75da5cb936",
+    "timeSeconds": 3
+  },
+  "sonar-pulse": {
+    "sourceSha256": "242b63c6e85c81ee11ba9d8bb4ae32c60e7e43fa3a8f7737fd7a87bdf3aa857d",
+    "timeSeconds": 3
+  },
+  "starfield": {
+    "sourceSha256": "0eabd2fe94c75ccd99644a4323feee6a7c0285bf1af8800201025e1f1beae6d3",
+    "timeSeconds": 3
+  },
+  "sunlit-shallows": {
+    "sourceSha256": "9c3d35bc8e3121e183acee099ab0407e12162678d38c0237db54a3429776eaba",
+    "timeSeconds": 3
+  },
+  "warp-speed": {
+    "sourceSha256": "67302c18cbf6b7de0b6bd4087751e95c6d7b9c23e010ec38e9c3bf88a096a4e3",
+    "timeSeconds": 3
+  },
+  "waves": {
+    "sourceSha256": "8e082d260cb010a7a392e250ed6db1d5452758daf3eb40c3f1693183b2cf7cc9",
+    "timeSeconds": 3
+  }
+}

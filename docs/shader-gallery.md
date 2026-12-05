@@ -4,13 +4,13 @@ The [public gallery](https://hbmartin.github.io/HolodeckShaders/) follows the or
 
 ## Render and review stills
 
-Use Xcode with the Metal Toolchain component, Python 3.9 or later, and `cwebp` (Homebrew package `webp`). Put the installed Holodeck shader tool on your PATH and keep its matching resource bundle beside it. Run the command from the library root with the absolute path to your chosen Python interpreter.
+Use Xcode with the Metal Toolchain component, Python 3.9 or later, and `cwebp` (Homebrew package `webp`). Put the intended Holodeck shader tool's directory first on your PATH when you have multiple installations. Keep the matching resource bundle beside the executable. The render command prints the selected absolute executable path and uses it for preflight, compilation, and rendering. Run the command from the library root with the absolute path to your chosen Python interpreter.
 
 ```sh
 /absolute/path/to/python3 -I tools/shader_gallery.py render
 ```
 
-The command completes the [native preflight](shader-authoring.md#native-checker-preflight), runs compile validation, and renders each indexed scene at 960×540. Add `--shader aurora` to render one scene, or repeat `--shader` to select several. The default sample is three seconds. Add an ID and a numeric timestamp in seconds to `gallery/preview-times.json` when another frame is more representative.
+The command completes the [native preflight](shader-authoring.md#native-checker-preflight), runs compile validation, and renders each indexed scene at 960×540. Add `--shader aurora` to render one scene, or repeat `--shader` to select several. The default sample is three seconds. Add an indexed ID and a nonnegative numeric timestamp in seconds to `gallery/preview-times.json` when another frame is more representative.
 
 Build and serve the gallery locally. The site builder fetches the pinned portable checker from GitHub and works on macOS and Linux.
 
@@ -19,8 +19,10 @@ python3 -I tools/shader_gallery.py build
 python3 -m http.server --bind 127.0.0.1 --directory dist 8000
 ```
 
-Open [the local gallery](http://127.0.0.1:8000/HolodeckShaders/). Commit the reviewed WebP stills from `gallery/previews/` with the matching source changes. Refresh stills when a shader, one of its declared shared sources, or its timestamp changes. Remove its still and timestamp override when a shader leaves the index. Raw renders and the generated site stay in ignored storage. A card with no still shows its metadata palette and keeps its download available.
+Open [the local gallery](http://127.0.0.1:8000/HolodeckShaders/). Commit the reviewed WebP stills from `gallery/previews/` and the updated `gallery/preview-provenance.json` with the matching source changes. The render command records each selected still's assembled-source hash and frame time. Refresh stills when a shader, one of its declared shared sources, or its timestamp changes. Remove its still, provenance record, and any timestamp override when a shader leaves the index. Raw renders and the generated site stay in ignored storage.
+
+The build warns when a still has missing or mismatched provenance and keeps it visible. A card with no still shows its metadata palette and keeps its download available. **View shader body** links to the build's Git commit. Local builds warn about uncommitted shader inputs, and links from unpublished commits may become available after push.
 
 ## Publish
 
-Set **Settings → Pages → Source** to **GitHub Actions** before merging the gallery workflow. The **Publish shader gallery** workflow builds and deploys the site on each push to `main`. Check the deployment link in the workflow run after the first merge and confirm a collection filter and a Metal download work on the public site.
+Set **Settings → Pages → Source** to **GitHub Actions** for the first deployment. The **Publish shader gallery** workflow builds and deploys the site on each push to `main`. Check the deployment link in the workflow run and confirm a collection filter and a Metal download work on the public site.

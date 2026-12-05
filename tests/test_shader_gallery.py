@@ -132,6 +132,22 @@ class BuildSummaryTests(unittest.TestCase):
         self.assertIn("unknown indexed shaders: unlisted", content)
         self.assertNotIn("Gallery build failed", content)
 
+    def test_build_verifies_a_prepared_checker_without_downloading(self):
+        artifact = self.root / "prepared checker.pyz"
+        with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.summary)}):
+            with mock.patch.object(GALLERY["subprocess"], "check_output", side_effect=["revision", b""]) as lookup:
+                with mock.patch.object(GALLERY["subprocess"], "run") as verify:
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        GALLERY["build"](self.root, checker_artifact=artifact)
+
+        verify.assert_called_once_with(
+            [GALLERY["sys"].executable, "-I", str(self.root / "tools/checker_bootstrap.py"),
+             "verify-artifact", "--artifact", str(artifact.resolve())],
+            check=True,
+        )
+        self.assertEqual([call.args[0][0] for call in lookup.call_args_list], ["git", "git"])
+        self.assertTrue((self.root / "dist/HolodeckShaders/index.html").is_file())
+
     def test_early_failure_writes_an_incomplete_check_summary(self):
         self.index.write_text("{", encoding="utf-8")
 
@@ -202,7 +218,7 @@ class RenderRecoveryTests(unittest.TestCase):
         self.assert_provenance_rebuilt()
 
     def test_partial_render_leaves_corrupt_provenance_intact(self):
-        with self.assertRaisesRegex(ValueError, "without --shader"):
+        with self.assertRaisesRegex(ValueError, "Omit --shader or list every indexed ID"):
             self.run_render(["aurora"])
         self.assertEqual(self.preview.read_bytes(), b"old still")
         self.assertEqual(self.manifest.read_text(encoding="utf-8"), "{")

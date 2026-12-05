@@ -110,7 +110,10 @@ def render(root, index, args):
         provenance = read_provenance(gallery)
     except ValueError as error:
         if len(shader_ids) != len(indexed):
-            raise ValueError(f"{error}. Run render without --shader to rebuild preview provenance.") from error
+            raise ValueError(
+                f"{error}. Rebuild preview provenance with a full render. "
+                "Omit --shader or list every indexed ID with repeated --shader flags."
+            ) from error
         warn(f"{error}. Rebuilding preview provenance with a full render.")
         provenance = {}
 
@@ -320,7 +323,7 @@ def write_warning_summary(warnings, *, failed=False):
         warn(f"Could not write the GitHub Actions summary: {error}")
 
 
-def build(root):
+def build(root, *, checker_artifact=None):
     warnings = []
 
     def build_warning(message):
@@ -330,21 +333,23 @@ def build(root):
     failed = True
     try:
         index = read_json(root / "index.json")
-        build_site(root, index, build_warning)
+        build_site(root, index, build_warning, checker_artifact)
         failed = False
     finally:
         write_warning_summary(warnings, failed=failed)
 
 
-def build_site(root, index, build_warning):
+def build_site(root, index, build_warning, checker_artifact):
     revision = subprocess.check_output(
         ["git", "-C", str(root), "rev-parse", "HEAD"], text=True,
     ).strip()
-    prepared = subprocess.check_output(
-        [sys.executable, "-I", str(root / "tools/checker_bootstrap.py"), "prepare"],
-        text=True,
-    )
-    checker = json.loads(prepared)["artifactPath"]
+    bootstrap = [sys.executable, "-I", str(root / "tools/checker_bootstrap.py")]
+    if checker_artifact is None:
+        prepared = subprocess.check_output([*bootstrap, "prepare"], text=True)
+        checker = json.loads(prepared)["artifactPath"]
+    else:
+        checker = str(checker_artifact.resolve())
+        subprocess.run([*bootstrap, "verify-artifact", "--artifact", checker], check=True)
     gallery = root / "gallery"
     indexed = index["shaders"]
     try:
@@ -414,7 +419,8 @@ def main():
     subcommands = parser.add_subparsers(dest="command", required=True)
     render_command = subcommands.add_parser("render", help="render local WebP stills")
     render_command.add_argument("--shader", action="append", help="render only this indexed ID (repeatable)")
-    subcommands.add_parser("build", help="generate the static gallery in dist/HolodeckShaders")
+    build_command = subcommands.add_parser("build", help="generate the static gallery in dist/HolodeckShaders")
+    build_command.add_argument("--checker-artifact", type=Path, help="use a prepared checker that matches the lock")
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
@@ -422,7 +428,7 @@ def main():
         if args.command == "render":
             render(root, read_json(root / "index.json"), args)
         else:
-            build(root)
+            build(root, checker_artifact=args.checker_artifact)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"shader gallery: {error}\n")
 

@@ -1,9 +1,13 @@
 import contextlib
 import io
+import json
+import os
 from pathlib import Path
 import runpy
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 
 GALLERY = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/shader_gallery.py"))
@@ -44,26 +48,108 @@ class PreviewTimesTests(unittest.TestCase):
                         GALLERY["read_preview_times"](gallery, ["aurora"])
 
 
+    def test_build_keeps_valid_times_when_some_entries_are_bad(self):
+        with tempfile.TemporaryDirectory() as directory:
+            gallery = Path(directory)
+            (gallery / "preview-times.json").write_text(
+                '{"aurora": 1, "aurora": 2, "waves": 4, "plasma": -1, "unlisted": 3}',
+                encoding="utf-8",
+            )
+            warnings = []
+
+            times = GALLERY["read_preview_times"](gallery, ["aurora", "waves", "plasma"], warn=warnings.append)
+
+            self.assertEqual(times, {"aurora": None, "waves": 4, "plasma": None})
+            self.assertEqual(len(warnings), 3)
+            self.assertIn("unknown indexed shaders: unlisted", warnings[0])
+            self.assertIn("Skipping the frame time check for aurora", warnings[1])
+            self.assertIn("Skipping the frame time check for plasma", warnings[2])
+
+
 class PreviewProvenanceTests(unittest.TestCase):
-    def test_warns_for_stale_or_unverified_previews(self):
+    def test_detects_stale_or_unverified_previews(self):
         with tempfile.TemporaryDirectory() as directory:
             assembled = Path(directory) / "aurora.metal"
             assembled.write_bytes(b"assembled source\n")
-            record = {"sourceSha256": GALLERY["source_hash"](assembled), "timeSeconds": 3}
-            examples = [
-                (record, 3, ""),
-                (record, None, ""),
-                (record, 5, "preview timestamp changed"),
-                ({**record, "sourceSha256": "0" * 64}, 3, "preview source differs"),
-                (None, 3, "preview provenance is missing or invalid"),
-                ({**record, "timeSeconds": True}, 3, "preview provenance is missing or invalid"),
-            ]
-            for provenance, expected_time, message in examples:
-                with self.subTest(provenance=provenance, expected_time=expected_time):
-                    stderr = io.StringIO()
-                    with contextlib.redirect_stderr(stderr):
-                        GALLERY["warn_if_stale"]("aurora", assembled, provenance, expected_time)
-                    if message:
-                        self.assertIn(f"aurora: {message}", stderr.getvalue())
-                    else:
-                        self.assertEqual(stderr.getvalue(), "")
+            preview = Path(directory) / "aurora.webp"
+            preview.write_bytes(b"original still")
+            record = {
+                "sourceSha256": GALLERY["file_hash"](assembled),
+                "previewSha256": GALLERY["file_hash"](preview),
+                "timeSeconds": 3,
+            }
+            issue = GALLERY["preview_issue"]
+            self.assertIsNone(issue(assembled, preview, record, 3))
+            self.assertIsNone(issue(assembled, preview, record, None))
+            self.assertEqual(issue(assembled, preview, record, 5), "preview timestamp changed")
+
+            source_mismatch = {**record, "sourceSha256": "0" * 64}
+            self.assertEqual(issue(assembled, preview, source_mismatch, 3), "preview source differs from the download")
+            old_record = {"sourceSha256": record["sourceSha256"], "timeSeconds": 3}
+            self.assertEqual(issue(assembled, preview, old_record, 3), "preview provenance is missing or invalid")
+
+            preview.write_bytes(b"swapped still")
+            self.assertEqual(issue(assembled, preview, record, 3), "preview image differs from its recorded hash")
+
+    def test_summary_preserves_existing_content_and_escapes_warning_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            summary = Path(directory) / "step-summary.md"
+            summary.write_text("Existing content\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
+                GALLERY["write_warning_summary"](["aurora: unexpected </pre> & more"])
+            content = summary.read_text(encoding="utf-8")
+            self.assertTrue(content.startswith("Existing content\n"))
+            self.assertIn("Shader gallery preview check", content)
+            self.assertIn("aurora: unexpected &lt;/pre&gt; &amp; more", content)
+
+
+class RenderRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        gallery = self.root / "gallery"
+        (gallery / "previews").mkdir(parents=True)
+        (gallery / "preview-times.json").write_text("{}", encoding="utf-8")
+        self.manifest = gallery / "preview-provenance.json"
+        self.manifest.write_text("{", encoding="utf-8")
+        self.preview = gallery / "previews/aurora.webp"
+        self.preview.write_bytes(b"old still")
+        self.index = {"shaders": ["aurora"]}
+        self.render = GALLERY["render"]
+
+    def run_render(self, selected=None, *, omit_source=False):
+        def fake_run(command, *, check):
+            if command[1:3] == ["library", "render"]:
+                output = Path(command[command.index("--output-dir") + 1])
+                output.mkdir()
+                (output / "frame.png").write_bytes(b"rendered frame")
+                if not omit_source:
+                    (output / "source.metal").write_bytes(b"rendered Metal source")
+            if command[0] == "/test/cwebp":
+                Path(command[-1]).write_bytes(b"encoded still")
+
+        with mock.patch.object(GALLERY["shutil"], "which", side_effect=lambda name: f"/test/{name}"):
+            with mock.patch.object(GALLERY["subprocess"], "run", side_effect=fake_run):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.render(self.root, self.index, SimpleNamespace(shader=selected))
+
+    def test_full_render_rebuilds_corrupt_provenance(self):
+        self.run_render()
+
+        self.assertEqual(self.preview.read_bytes(), b"encoded still")
+        record = json.loads(self.manifest.read_text(encoding="utf-8"))["aurora"]
+        self.assertEqual(record["previewSha256"], GALLERY["file_hash"](self.preview))
+        self.assertEqual(record["timeSeconds"], GALLERY["DEFAULT_TIME"])
+
+    def test_partial_render_leaves_corrupt_provenance_intact(self):
+        with self.assertRaisesRegex(ValueError, "without --shader"):
+            self.run_render(["aurora"])
+        self.assertEqual(self.preview.read_bytes(), b"old still")
+        self.assertEqual(self.manifest.read_text(encoding="utf-8"), "{")
+
+    def test_missing_source_leaves_existing_outputs_intact(self):
+        with self.assertRaisesRegex(ValueError, "aurora: native renderer did not produce source.metal"):
+            self.run_render(omit_source=True)
+        self.assertEqual(self.preview.read_bytes(), b"old still")
+        self.assertEqual(self.manifest.read_text(encoding="utf-8"), "{")

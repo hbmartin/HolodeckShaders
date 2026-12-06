@@ -982,30 +982,113 @@ class RenderRecoveryTests(unittest.TestCase):
         self.native.assert_not_called()
         self.assertEqual(self.preview.read_bytes(), b"old still")
 
-    def test_provenance_reservation_failure_stops_render_before_native_work(self):
+    def temporary_outputs(self):
+        return list((self.root / "gallery").glob("**/.*.tmp"))
+
+    def test_unwritable_output_directory_stops_render_before_native_work(self):
         original_provenance = self.manifest.read_bytes()
-        gallery_inode = self.manifest.parent.stat().st_ino
         original_open = os.open
 
-        def open_entry(path, flags, *args, **kwargs):
-            if str(path).startswith(f".{self.manifest.name}."):
-                self.assertTrue(flags & os.O_CREAT)
-                self.assertTrue(flags & os.O_EXCL)
-                self.assertTrue(flags & os.O_NOFOLLOW)
-                self.assertEqual(os.fstat(kwargs["dir_fd"]).st_ino, gallery_inode)
-                raise PermissionError(errno.EACCES, "read-only gallery", path)
-            return original_open(path, flags, *args, **kwargs)
+        for relative_path in ("gallery", "gallery/previews"):
+            with self.subTest(relative_path=relative_path):
+                directory_inode = (self.root / relative_path).stat().st_ino
 
-        with mock.patch.object(os, "open", side_effect=open_entry):
-            with self.assertRaises(PermissionError) as caught:
+                def open_entry(path, flags, *args, **kwargs):
+                    if str(path).startswith(".shader-gallery.") and os.fstat(kwargs["dir_fd"]).st_ino == directory_inode:
+                        self.assertTrue(flags & os.O_CREAT)
+                        self.assertTrue(flags & os.O_EXCL)
+                        self.assertTrue(flags & os.O_NOFOLLOW)
+                        raise PermissionError(errno.EACCES, "Permission denied", path)
+                    return original_open(path, flags, *args, **kwargs)
+
+                with mock.patch.object(os, "open", side_effect=open_entry):
+                    with self.assertRaises(PermissionError) as caught:
+                        self.run_render()
+
+                self.assertEqual(caught.exception.errno, errno.EACCES)
+                self.assertIn(f"cannot create files in {relative_path}/", str(caught.exception))
+                self.native.assert_not_called()
+                self.assertEqual(self.preview.read_bytes(), b"old still")
+                self.assertEqual(self.manifest.read_bytes(), original_provenance)
+                self.assertFalse(self.temporary_outputs())
+
+    def test_no_temporary_output_exists_during_native_work(self):
+        self.run_render(during_native=lambda: self.assertFalse(self.temporary_outputs()))
+
+        self.assert_provenance_rebuilt()
+        self.assertFalse(self.temporary_outputs())
+
+    def test_provenance_reaches_disk_before_stills_and_its_directory_after_rename(self):
+        gallery_inode = self.manifest.parent.stat().st_ino
+        original_replace = os.replace
+        events = []
+
+        def sync(descriptor):
+            info = os.fstat(descriptor)
+            if stat.S_ISREG(info.st_mode):
+                self.assertGreater(info.st_size, 0)
+                events.append("sync provenance file")
+            else:
+                self.assertEqual(info.st_ino, gallery_inode)
+                events.append("sync gallery")
+
+        def replace(source, name, *, src_dir_fd, dst_dir_fd):
+            events.append(f"replace {name}")
+            return original_replace(source, name, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        with mock.patch.dict(self.render.__globals__, {"sync_descriptor": sync}):
+            with mock.patch.object(os, "replace", side_effect=replace):
                 self.run_render()
 
-        self.assertEqual(caught.exception.filename, "gallery/preview-provenance.json")
-        self.native.assert_not_called()
-        self.assertEqual(self.preview.read_bytes(), b"old still")
-        self.assertEqual(self.manifest.read_bytes(), original_provenance)
+        self.assertEqual(events, [
+            "sync provenance file",
+            "replace aurora.webp",
+            "replace waves.webp",
+            f"replace {self.manifest.name}",
+            "sync gallery",
+        ])
+        self.assert_provenance_rebuilt()
 
-    def test_provenance_write_or_close_failure_preserves_installed_stills(self):
+    def test_directory_sync_failure_warns_after_installing_outputs(self):
+        warnings = []
+
+        def sync(descriptor):
+            if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+                raise OSError(errno.EIO, "I/O error")
+
+        with mock.patch.dict(self.render.__globals__, {"sync_descriptor": sync, "warn": warnings.append}):
+            self.run_render()
+
+        self.assert_provenance_rebuilt()
+        self.assertTrue(any(
+            message.startswith("Could not flush gallery/ to disk") and "I/O error" in message
+            for message in warnings
+        ), warnings)
+
+    def test_sync_prefers_a_full_drive_flush_and_falls_back_to_fsync(self):
+        sync = GALLERY["sync_descriptor"]
+        platforms = {
+            "full sync": SimpleNamespace(F_FULLFSYNC=51, fcntl=mock.Mock()),
+            "full sync unsupported": SimpleNamespace(
+                F_FULLFSYNC=51, fcntl=mock.Mock(side_effect=OSError(errno.ENOTSUP, "unsupported")),
+            ),
+            "no full sync": SimpleNamespace(),
+        }
+
+        for platform, fcntl_module in platforms.items():
+            with self.subTest(platform=platform):
+                with mock.patch.dict(sync.__globals__, {"fcntl": fcntl_module}):
+                    with mock.patch.object(os, "fsync") as fsync:
+                        sync(7)
+
+                if hasattr(fcntl_module, "fcntl"):
+                    fcntl_module.fcntl.assert_called_once_with(7, 51)
+                if platform == "full sync":
+                    fsync.assert_not_called()
+                else:
+                    fsync.assert_called_once_with(7)
+
+    def test_provenance_write_sync_or_close_failure_preserves_installed_stills(self):
         original_entries = set(self.manifest.parent.iterdir())
         original_provenance = self.manifest.read_bytes()
 
@@ -1019,17 +1102,21 @@ class RenderRecoveryTests(unittest.TestCase):
 
             if operation == "write":
                 target.write.side_effect = OSError(errno.ENOSPC, "disk full")
-            else:
+            elif operation == "close":
                 target.close.side_effect = fail_close
             return target
 
-        for operation in ("write", "close"):
+        def sync_provenance(descriptor):
+            if operation == "sync":
+                raise OSError(errno.ENOSPC, "disk full")
+
+        for operation in ("write", "sync", "close"):
             with self.subTest(operation=operation):
-                with mock.patch.dict(self.render.__globals__, {"open": open_provenance}):
+                with mock.patch.dict(self.render.__globals__, {"open": open_provenance, "sync_descriptor": sync_provenance}):
                     with self.assertRaises(OSError) as caught:
                         self.run_render()
 
-                self.assertEqual(caught.exception.filename, "gallery/preview-provenance.json")
+                self.assertRegex(caught.exception.filename, r"^gallery/\.preview-provenance\.json\.[0-9a-f]{16}\.tmp$")
                 self.assertEqual(caught.exception.errno, errno.ENOSPC)
                 self.assertEqual(self.preview.read_bytes(), b"old still")
                 self.assertFalse(self.preview.with_name("waves.webp").exists())
@@ -1064,27 +1151,47 @@ class RenderRecoveryTests(unittest.TestCase):
         self.assertEqual(self.preview.read_bytes(), b"old still")
         self.assertEqual(self.manifest.read_bytes(), original_provenance)
 
-    def test_render_rejects_a_filesystem_mismatch_before_native_work(self):
-        original_provenance = self.manifest.read_bytes()
+    @contextlib.contextmanager
+    def simulate_other_filesystem(self, path):
         original_fstat = os.fstat
+        destination_stat = path.stat()
 
-        for relative_path in ("gallery", "gallery/previews"):
+        def fstat(descriptor):
+            info = original_fstat(descriptor)
+            if (info.st_dev, info.st_ino) == (destination_stat.st_dev, destination_stat.st_ino):
+                return SimpleNamespace(st_dev=info.st_dev + 1)
+            return info
+
+        with mock.patch.object(os, "fstat", side_effect=fstat):
+            yield
+
+    def gallery_snapshot(self):
+        return {
+            path: path.read_bytes() if path.is_file() else None
+            for path in (self.root / "gallery").rglob("*")
+        }
+
+    def test_render_rejects_a_filesystem_mismatch_before_native_work(self):
+        for relative_path in ("gallery/previews", "gallery"):
             with self.subTest(relative_path=relative_path):
-                destination_stat = (self.root / relative_path).stat()
+                if relative_path == "gallery":
+                    # gallery/ must match only when render has to create gallery/previews/ in it.
+                    self.preview.unlink()
+                    self.preview.parent.rmdir()
+                original = self.gallery_snapshot()
 
-                def fstat(descriptor):
-                    info = original_fstat(descriptor)
-                    if (info.st_dev, info.st_ino) == (destination_stat.st_dev, destination_stat.st_ino):
-                        return SimpleNamespace(st_dev=info.st_dev + 1)
-                    return info
-
-                with mock.patch.object(os, "fstat", side_effect=fstat):
+                with self.simulate_other_filesystem(self.root / relative_path):
                     with self.assertRaisesRegex(OSError, rf"\.cache/gallery.*different filesystem from {relative_path}/"):
                         self.run_render()
 
                 self.native.assert_not_called()
-                self.assertEqual(self.preview.read_bytes(), b"old still")
-                self.assertEqual(self.manifest.read_bytes(), original_provenance)
+                self.assertEqual(self.gallery_snapshot(), original)
+
+    def test_render_allows_gallery_on_another_filesystem_when_previews_matches(self):
+        with self.simulate_other_filesystem(self.manifest.parent):
+            self.run_render()
+
+        self.assert_provenance_rebuilt()
 
     def test_render_creates_a_missing_preview_directory_after_staging(self):
         self.preview.unlink()

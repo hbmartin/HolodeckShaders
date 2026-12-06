@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import reprlib
 import shutil
 import subprocess
 import sys
@@ -22,8 +23,8 @@ DUPLICATE_TIMESTAMP = object()
 SHADER_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 
 
-def read_json(path):
-    return json.loads(path.read_text(encoding="utf-8"))
+def read_json(path, *, object_pairs_hook=None):
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=object_pairs_hook)
 
 
 def unique_object(pairs):
@@ -327,42 +328,68 @@ def write_warning_summary(warnings, *, failed=False):
         warn(f"Could not write the GitHub Actions summary: {error}")
 
 
-def deduplicate_shader_ids(shader_ids, field, report_warning):
+def valid_id(value):
+    return isinstance(value, str) and len(value) <= 100 and SHADER_ID_PATTERN.fullmatch(value) is not None
+
+
+def unique_shader_ids(shader_ids, field, report_warning):
     unique = []
     seen = set()
     for position, shader_id in enumerate(shader_ids):
         if shader_id in seen:
-            report_warning(f"{field}[{position}]: duplicate shader ID {shader_id!r}. Keeping the first occurrence.")
+            message = f"{field}[{position}]: duplicate shader ID {shader_id!r}"
+            if report_warning is None:
+                raise ValueError(message)
+            report_warning(f"{message}. Keeping the first occurrence.")
             continue
         seen.add(shader_id)
         unique.append(shader_id)
     return unique
 
 
-def read_gallery_index(path, *, report_warning=warn):
-    index = read_json(path)
+def read_gallery_index(path, *, report_warning=None):
+    try:
+        index = read_json(path, object_pairs_hook=unique_object)
+    except ValueError as error:
+        raise ValueError(f"{path.name}: {error}") from error
     if not isinstance(index, dict):
         raise ValueError(f"{path.name}: expected a JSON object")
 
     shader_ids = index.get("shaders")
-    if not isinstance(shader_ids, list):
-        raise ValueError(f"{path.name}: shaders must be a list of shader IDs")
+    if not isinstance(shader_ids, list) or not shader_ids:
+        raise ValueError(f"{path.name}: shaders must be a nonempty list of shader IDs")
     for position, shader_id in enumerate(shader_ids):
-        if not isinstance(shader_id, str) or len(shader_id) > 100 or not SHADER_ID_PATTERN.fullmatch(shader_id):
+        if not valid_id(shader_id):
             raise ValueError(
                 f"{path.name}: shaders[{position}] must be a lowercase hyphen-separated shader ID"
-                f" of at most 100 characters, got {shader_id!r}"
+                f" of at most 100 characters, got {reprlib.repr(shader_id)}"
             )
-    index["shaders"] = deduplicate_shader_ids(shader_ids, f"{path.name}: shaders", report_warning)
+    index["shaders"] = unique_shader_ids(shader_ids, f"{path.name}: shaders", report_warning)
     indexed = set(index["shaders"])
+
+    default = index.get("defaultShaderID")
+    if not isinstance(default, str) or default not in indexed:
+        raise ValueError(f"{path.name}: defaultShaderID must identify an indexed shader")
 
     collections = index.get("collections", [])
     if not isinstance(collections, list):
         raise ValueError(f"{path.name}: collections must be a list")
+    collection_ids = set()
     for position, collection in enumerate(collections):
         entry = f"{path.name}: collections[{position}]"
         if not isinstance(collection, dict):
             raise ValueError(f"{entry} must be an object")
+        collection_id = collection.get("id")
+        if not valid_id(collection_id):
+            raise ValueError(
+                f"{entry}.id must be a lowercase hyphen-separated ID of at most 100 characters,"
+                f" got {reprlib.repr(collection_id)}"
+            )
+        if collection_id == "all":
+            raise ValueError(f"{entry}.id: 'all' is reserved")
+        if collection_id in collection_ids:
+            raise ValueError(f"{entry}.id: duplicate collection ID {collection_id!r}")
+        collection_ids.add(collection_id)
         name = collection.get("name")
         if not isinstance(name, str) or not name.strip():
             raise ValueError(f"{entry}.name must be a nonempty string")
@@ -371,7 +398,7 @@ def read_gallery_index(path, *, report_warning=warn):
             not isinstance(shader_id, str) or shader_id not in indexed for shader_id in members
         ):
             raise ValueError(f"{entry}.shaderIDs must be a nonempty list of indexed shader IDs")
-        collection["shaderIDs"] = deduplicate_shader_ids(members, f"{entry}.shaderIDs", report_warning)
+        collection["shaderIDs"] = unique_shader_ids(members, f"{entry}.shaderIDs", report_warning)
 
     return index
 
@@ -390,6 +417,33 @@ def build(root, *, checker_artifact=None):
         failed = False
     finally:
         write_warning_summary(warnings, failed=failed)
+
+
+def replace_site(site, destination):
+    if not destination.exists():
+        site.replace(destination)
+        return
+
+    backup = Path(tempfile.mkdtemp(prefix=".gallery-backup-", dir=destination.parent))
+    try:
+        destination.replace(backup)
+    except OSError:
+        backup.rmdir()
+        raise
+
+    try:
+        site.replace(destination)
+    except OSError as install_error:
+        try:
+            backup.replace(destination)
+        except OSError as restore_error:
+            raise OSError(
+                f"Could not install gallery: {install_error}. "
+                f"Could not restore the previous site from {backup}: {restore_error}"
+            ) from restore_error
+        raise
+
+    shutil.rmtree(backup)
 
 
 def build_site(root, index, build_warning, checker_artifact):
@@ -433,7 +487,9 @@ def build_site(root, index, build_warning, checker_artifact):
         try:
             subprocess.run([*bootstrap, "verify-artifact", "--artifact", str(checker)], check=True)
         except subprocess.CalledProcessError as error:
-            raise ValueError(f"Could not verify checker from {checker_origin}: {checker_artifact}") from error
+            raise ValueError(
+                f"Could not verify checker from {checker_origin}: {checker_artifact} (exit status {error.returncode})"
+            ) from error
 
         site = scratch / "site"
         sources = site / "sources"
@@ -468,9 +524,7 @@ def build_site(root, index, build_warning, checker_artifact):
         (site / "index.html").write_text(page(index, cards), encoding="utf-8")
         for asset in ("style.css", "gallery.js"):
             shutil.copyfile(gallery / asset, site / asset)
-        if destination.exists():
-            shutil.rmtree(destination)
-        site.replace(destination)
+        replace_site(site, destination)
 
     print(f"Built {len(cards)} shader cards in {destination}")
 

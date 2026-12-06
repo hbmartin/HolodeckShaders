@@ -61,6 +61,13 @@ jobs:
         env:
           CHECKER_ARTIFACT: ${{ steps.checker.outputs.artifactPath }}
         run: python3 -I tools/checker_bootstrap.py verify-source --source "$GITHUB_WORKSPACE/.cache/checker-source" --artifact "$CHECKER_ARTIFACT"
+      - name: Compare gallery ID rules with the pinned checker
+        if: matrix.python-version == '3.15'
+        env:
+          GALLERY_PARITY_CHECKER_ARTIFACT: ${{ steps.checker.outputs.artifactPath }}
+        run: |
+          test -n "$GALLERY_PARITY_CHECKER_ARTIFACT"
+          python3 -I -B -m unittest discover -s tests -p test_shader_gallery.py -k CheckerIDParityTests -v
       - name: Build the static gallery and report preview warnings
         if: >-
           ${{ !cancelled() && steps.checker.outcome == 'success' &&

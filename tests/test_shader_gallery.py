@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -11,7 +12,8 @@ import unittest
 from unittest import mock
 
 
-GALLERY = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/shader_gallery.py"))
+ROOT = Path(__file__).resolve().parents[1]
+GALLERY = runpy.run_path(str(ROOT / "tools/shader_gallery.py"))
 
 
 class PreviewTimesTests(unittest.TestCase):
@@ -121,13 +123,37 @@ class MarkupTests(unittest.TestCase):
         )
 
 
+@unittest.skipUnless(os.environ.get("GALLERY_PARITY_CHECKER_ARTIFACT"), "requires a prepared checker")
+class CheckerIDParityTests(unittest.TestCase):
+    def test_gallery_id_rule_matches_the_pinned_checker(self):
+        artifact = os.environ["GALLERY_PARITY_CHECKER_ARTIFACT"]
+        subprocess.run([
+            sys.executable, "-I", str(ROOT / "tools/checker_bootstrap.py"),
+            "verify-artifact", "--artifact", artifact,
+        ], check=True)
+        with mock.patch.object(sys, "path", [artifact, *sys.path]):
+            from holodeck_shader_check.authoring import Authoring
+
+        checker = Authoring(ROOT)
+        samples = (
+            "aurora", "7", "aurora-wave-2", "a" * 100, "a" * 101, "", None, 42, [],
+            "Aurora", "aurora wave", "aurora_wave", "aurora--wave", "-aurora", "aurora-", "aurora\n", "élan",
+        )
+        for shader_id in samples:
+            with self.subTest(shader_id=shader_id):
+                self.assertEqual(GALLERY["valid_id"](shader_id), checker.valid_id(shader_id))
+
+
 class BuildSummaryTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
         self.root = Path(scratch.name)
         self.index = self.root / "index.json"
-        self.index.write_text('{"shaders": []}', encoding="utf-8")
+        self.catalog = {"shaders": ["aurora"], "defaultShaderID": "aurora"}
+        self.collection = {"id": "featured", "name": "Featured", "shaderIDs": ["aurora"]}
+        self.index.write_text(json.dumps(self.catalog), encoding="utf-8")
+        self.write_shader_metadata("aurora")
         self.gallery = self.root / "gallery"
         self.gallery.mkdir()
         (self.gallery / "preview-times.json").write_text('{"unlisted": 3}', encoding="utf-8")
@@ -138,7 +164,19 @@ class BuildSummaryTests(unittest.TestCase):
         self.artifact.write_bytes(b"prepared checker")
         self.site = self.root / "dist/HolodeckShaders"
 
+    def write_shader_metadata(self, shader_id):
+        asset = self.root / "shaders" / shader_id
+        asset.mkdir(parents=True)
+        (asset / "metadata.json").write_text(json.dumps({
+            "name": shader_id, "shared": ["common", "fragment"],
+            "colors": [[0, 0, 0], [1, 1, 1]],
+        }), encoding="utf-8")
+
     def run_build(self, *, checker_artifact=None, run=None):
+        def assemble(command, *, check):
+            if command[3] == "assemble":
+                Path(command[-1]).write_text("assembled Metal", encoding="utf-8")
+
         outputs = ["revision"]
         if checker_artifact is None:
             outputs.append(json.dumps({"artifactPath": str(self.artifact)}))
@@ -146,7 +184,7 @@ class BuildSummaryTests(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.summary)}))
             lookup = stack.enter_context(mock.patch.object(GALLERY["subprocess"], "check_output", side_effect=outputs))
-            stack.enter_context(mock.patch.object(GALLERY["subprocess"], "run", side_effect=run))
+            stack.enter_context(mock.patch.object(GALLERY["subprocess"], "run", side_effect=run or assemble))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
             GALLERY["build"](self.root, checker_artifact=checker_artifact)
@@ -164,15 +202,10 @@ class BuildSummaryTests(unittest.TestCase):
         indexed = ["aurora", "waves"]
         self.index.write_text(json.dumps({
             "shaders": ["aurora", "aurora", "waves"],
-            "collections": [{"name": "Featured", "shaderIDs": ["waves", "aurora", "waves"]}],
+            "defaultShaderID": "aurora",
+            "collections": [{**self.collection, "shaderIDs": ["waves", "aurora", "waves"]}],
         }), encoding="utf-8")
-        for shader_id in indexed:
-            asset = self.root / "shaders" / shader_id
-            asset.mkdir(parents=True)
-            (asset / "metadata.json").write_text(json.dumps({
-                "name": shader_id, "shared": ["common", "fragment"],
-                "colors": [[0, 0, 0], [1, 1, 1]],
-            }), encoding="utf-8")
+        self.write_shader_metadata("waves")
 
         def run(command, *, check):
             self.assertTrue(check)
@@ -209,6 +242,7 @@ class BuildSummaryTests(unittest.TestCase):
                 self.assertEqual(len(verified), 1)
                 self.assertFalse(verified[0].exists())
                 self.assertFalse(list(self.site.rglob("*.pyz")))
+                self.assertFalse(list(self.site.parent.glob(".gallery-backup-*")))
                 page = (self.site / "index.html").read_text(encoding="utf-8")
                 self.assertEqual(page.count('id="aurora"'), 1)
                 self.assertIn('data-shaders="aurora waves"', page)
@@ -218,15 +252,18 @@ class BuildSummaryTests(unittest.TestCase):
                 self.assertIn("index.json: collections[0].shaderIDs[2]: duplicate shader ID &#x27;waves&#x27;", summary)
                 self.summary.unlink()
 
-    def test_checker_verification_failure_names_the_original_file(self):
+    def test_checker_verification_failure_names_the_original_file_and_status(self):
         def reject(command, *, check):
-            raise GALLERY["subprocess"].CalledProcessError(2, command)
+            raise subprocess.CalledProcessError(status, command)
 
-        for checker_artifact, origin in ((None, "the prepared cache"), (self.artifact, "--checker-artifact")):
+        for checker_artifact, origin, status in (
+            (None, "the prepared cache", 1), (self.artifact, "--checker-artifact", 2),
+        ):
             with self.subTest(origin=origin):
                 with self.assertRaises(ValueError) as caught:
                     self.run_build(checker_artifact=checker_artifact, run=reject)
                 self.assertIn(f"checker from {origin}: {self.artifact}", str(caught.exception))
+                self.assertIn(f"(exit status {status})", str(caught.exception))
                 self.assertIn("Gallery build failed", self.summary.read_text(encoding="utf-8"))
                 self.summary.unlink()
 
@@ -236,6 +273,10 @@ class BuildSummaryTests(unittest.TestCase):
         previous_page.write_text("previous gallery", encoding="utf-8")
         samples = [
             ([], r"index\.json: expected a JSON object"),
+            ('{"shaders": [], "shaders": ["aurora"], "defaultShaderID": "aurora"}',
+             r"index\.json: duplicate key 'shaders'"),
+            ('{"collections": [{"id": "featured", "id": "favorites"}]}', r"index\.json: duplicate key 'id'"),
+            ({**self.catalog, "shaders": []}, r"index\.json: shaders must be a nonempty list"),
             ({"shaders": [{}]}, r"index\.json: shaders\[0\]"),
             ({"shaders": [""]}, r"index\.json: shaders\[0\]"),
             ({"shaders": ["  "]}, r"index\.json: shaders\[0\]"),
@@ -243,43 +284,98 @@ class BuildSummaryTests(unittest.TestCase):
             ({"shaders": ["Aurora"]}, r"index\.json: shaders\[0\]"),
             ({"shaders": ["aurora--wave"]}, r"index\.json: shaders\[0\]"),
             ({"shaders": ["a" * 101]}, r"index\.json: shaders\[0\]"),
-            ({"shaders": ["aurora"], "collections": None}, r"index\.json: collections must be a list"),
-            ({"shaders": ["aurora"], "collections": [42]}, r"index\.json: collections\[0\] must be an object"),
-            ({"shaders": ["aurora"], "collections": [{}]}, r"index\.json: collections\[0\]\.name"),
-            ({"shaders": ["aurora"], "collections": [{"name": "Featured", "shaderIDs": "aurora"}]},
-             r"index\.json: collections\[0\]\.shaderIDs"),
-            ({"shaders": ["aurora"], "collections": [{"name": "Featured", "shaderIDs": ["unlisted"]}]},
-             r"index\.json: collections\[0\]\.shaderIDs"),
+            ({"shaders": ["aurora"]}, r"index\.json: defaultShaderID"),
+            ({**self.catalog, "defaultShaderID": "unlisted"}, r"index\.json: defaultShaderID"),
+            ({**self.catalog, "defaultShaderID": {}}, r"index\.json: defaultShaderID"),
+            ({**self.catalog, "collections": None}, r"index\.json: collections must be a list"),
+            ({**self.catalog, "collections": [42]}, r"index\.json: collections\[0\] must be an object"),
         ]
+        for collection, field in (
+            ({"name": "Featured", "shaderIDs": ["aurora"]}, r"\[0\]\.id must be"),
+            ({**self.collection, "id": "Featured!"}, r"\[0\]\.id must be"),
+            ({**self.collection, "id": "a" * 101}, r"\[0\]\.id must be"),
+            ({**self.collection, "id": "all"}, r"\[0\]\.id: 'all' is reserved"),
+            ({**self.collection, "name": ""}, r"\[0\]\.name"),
+            ({**self.collection, "shaderIDs": "aurora"}, r"\[0\]\.shaderIDs"),
+            ({**self.collection, "shaderIDs": ["unlisted"]}, r"\[0\]\.shaderIDs"),
+        ):
+            samples.append(({**self.catalog, "collections": [collection]}, rf"index\.json: collections{field}"))
+        samples.append((
+            {**self.catalog, "collections": [self.collection, {**self.collection, "name": "Favorites"}]},
+            r"index\.json: collections\[1\]\.id: duplicate collection ID 'featured'",
+        ))
         for index, diagnostic in samples:
             with self.subTest(index=index):
-                self.index.write_text(json.dumps(index), encoding="utf-8")
+                self.index.write_text(index if isinstance(index, str) else json.dumps(index), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, diagnostic):
                     self.run_build()
                 self.assertEqual(previous_page.read_text(encoding="utf-8"), "previous gallery")
                 self.assertIn("Gallery build failed", self.summary.read_text(encoding="utf-8"))
                 self.summary.unlink()
+                self.assert_render_rejects_catalog(diagnostic)
 
-    def test_render_uses_the_shared_catalog_reader(self):
+    def assert_render_rejects_catalog(self, message):
         main = GALLERY["main"]
         render = mock.Mock()
         fixture = {"__file__": str(self.root / "tools/shader_gallery.py"), "render": render}
-        with mock.patch.dict(main.__globals__, fixture):
-            with mock.patch.object(sys, "argv", ["shader_gallery.py", "render"]):
-                with contextlib.redirect_stderr(io.StringIO()) as diagnostic:
-                    self.index.write_text('{"shaders": ["aurora wave"]}', encoding="utf-8")
-                    with self.assertRaises(SystemExit) as caught:
-                        main()
-                    self.assertEqual(caught.exception.code, 1)
-                    self.assertIn("shader gallery: index.json: shaders[0]", diagnostic.getvalue())
-                    render.assert_not_called()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(main.__globals__, fixture))
+            stack.enter_context(mock.patch.object(sys, "argv", ["shader_gallery.py", "render"]))
+            diagnostic = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            with self.assertRaises(SystemExit) as caught:
+                main()
+        self.assertEqual(caught.exception.code, 1)
+        self.assertRegex(diagnostic.getvalue(), rf"shader gallery: {message}")
+        self.assertNotIn("Keeping the first occurrence", diagnostic.getvalue())
+        render.assert_not_called()
 
-                    self.index.write_text('{"shaders": ["aurora", "aurora", "waves"]}', encoding="utf-8")
-                    main()
-                    self.assertIn("index.json: shaders[1]: duplicate shader ID 'aurora'", diagnostic.getvalue())
+    def test_render_rejects_repeated_shader_ids_before_preflight(self):
+        for catalog, field in (
+            ({**self.catalog, "shaders": ["aurora", "aurora"]}, r"shaders\[1\]"),
+            ({**self.catalog, "collections": [{**self.collection, "shaderIDs": ["aurora", "aurora"]}]},
+             r"collections\[0\]\.shaderIDs\[1\]"),
+        ):
+            with self.subTest(field=field):
+                self.index.write_text(json.dumps(catalog), encoding="utf-8")
+                self.assert_render_rejects_catalog(rf"index\.json: {field}: duplicate shader ID 'aurora'")
 
-        render.assert_called_once()
-        self.assertEqual(render.call_args.args[1]["shaders"], ["aurora", "waves"])
+    def test_invalid_id_diagnostic_is_bounded(self):
+        self.index.write_text(json.dumps({**self.catalog, "shaders": ["a" * 10_000]}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, r"index\.json: shaders\[0\].*\.\.\.") as caught:
+            self.run_build()
+        self.assertLess(len(str(caught.exception)), 200)
+
+    def test_failed_site_install_restores_or_retains_the_previous_site(self):
+        original_replace = Path.replace
+        for fail_restore in (False, True):
+            with self.subTest(fail_restore=fail_restore):
+                previous_page = self.site / "index.html"
+                previous_page.parent.mkdir(parents=True, exist_ok=True)
+                previous_page.write_text("previous gallery", encoding="utf-8")
+
+                def replace(path, target):
+                    if path.name == "site" and target == self.site:
+                        raise OSError("install blocked")
+                    if fail_restore and path.name.startswith(".gallery-backup-"):
+                        raise OSError("restore blocked")
+                    return original_replace(path, target)
+
+                with mock.patch.object(Path, "replace", replace):
+                    with self.assertRaisesRegex(OSError, "install blocked") as caught:
+                        self.run_build()
+
+                backups = list(self.site.parent.glob(".gallery-backup-*"))
+                if fail_restore:
+                    backup, = backups
+                    self.assertFalse(self.site.exists())
+                    self.assertIn(str(backup), str(caught.exception))
+                    self.assertIn("restore blocked", str(caught.exception))
+                    self.assertEqual((backup / "index.html").read_text(encoding="utf-8"), "previous gallery")
+                else:
+                    self.assertFalse(backups)
+                    self.assertEqual(previous_page.read_text(encoding="utf-8"), "previous gallery")
+                self.assertIn("Gallery build failed", self.summary.read_text(encoding="utf-8"))
+                self.summary.unlink()
 
     def test_symlink_loop_writes_a_failure_summary(self):
         artifact = self.root / "loop.pyz"
@@ -293,7 +389,7 @@ class BuildSummaryTests(unittest.TestCase):
     def test_early_failure_writes_an_incomplete_check_summary(self):
         self.index.write_text("{", encoding="utf-8")
 
-        with self.assertRaises(json.JSONDecodeError):
+        with self.assertRaisesRegex(ValueError, r"index\.json:"):
             self.run_build()
 
         content = self.summary.read_text(encoding="utf-8")

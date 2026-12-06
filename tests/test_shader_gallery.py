@@ -1011,52 +1011,123 @@ class RenderRecoveryTests(unittest.TestCase):
         self.assertFalse(self.temporary_outputs())
 
     @contextlib.contextmanager
-    def simulate_read_only_previews(self):
+    def restrict_previews(self, *, allow_new_entries=False):
+        """Deny every change in gallery/previews/, as a read-only filesystem does.
+
+        With allow_new_entries, deny only removing, renaming, or replacing an existing entry,
+        as an append-only or sticky directory, or one whose ACL denies deletion, does.
+        """
         preview_info = self.preview.parent.stat()
-        original_open = os.open
-        original_replace = os.replace
+        code = errno.EPERM if allow_new_entries else errno.EROFS
+        names = ("open", "replace", "rename", "unlink", "remove", "rmdir", "link", "symlink",
+                 "mkdir", "utime", "chmod", "access")
+        original = {name: getattr(os, name) for name in names}
+        original_stat = os.stat
+        writes = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
 
-        def is_preview_directory(descriptor):
-            return descriptor is not None and os.path.samestat(os.fstat(descriptor), preview_info)
+        def in_previews(path, dir_fd=None):
+            if isinstance(path, int):
+                return False
+            try:
+                if dir_fd is None:
+                    parent = original_stat(os.path.dirname(os.path.abspath(path)))
+                else:
+                    parent = os.fstat(dir_fd)
+            except OSError:
+                return False
+            return os.path.samestat(parent, preview_info)
 
-        def open_entry(path, flags, *args, **kwargs):
-            if flags & os.O_CREAT and is_preview_directory(kwargs.get("dir_fd")):
-                raise OSError(errno.EROFS, "Read-only file system", path)
-            return original_open(path, flags, *args, **kwargs)
+        def exists(path, dir_fd):
+            try:
+                original_stat(path, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return False
+            return True
 
-        def replace(source, name, *, src_dir_fd, dst_dir_fd):
-            if is_preview_directory(dst_dir_fd):
-                raise OSError(errno.EROFS, "Read-only file system", name)
-            return original_replace(source, name, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        def deny(path):
+            raise OSError(code, os.strerror(code), path)
 
-        with mock.patch.object(os, "open", side_effect=open_entry):
-            with mock.patch.object(os, "replace", side_effect=replace):
-                yield
+        def check_open(path, flags, *args, dir_fd=None, **kwargs):
+            if not allow_new_entries and flags & writes and in_previews(path, dir_fd):
+                deny(path)
+
+        def check_move(source, destination, *, src_dir_fd=None, dst_dir_fd=None):
+            if in_previews(source, src_dir_fd):
+                deny(source)
+            if in_previews(destination, dst_dir_fd) and (
+                not allow_new_entries or exists(destination, dst_dir_fd)
+            ):
+                deny(destination)
+
+        def check_removal(path, *, dir_fd=None):
+            if in_previews(path, dir_fd):
+                deny(path)
+
+        def check_link(source, destination, *, dst_dir_fd=None, **kwargs):
+            if not allow_new_entries and in_previews(destination, dst_dir_fd):
+                deny(destination)
+
+        def check_symlink(source, destination, *args, dir_fd=None):
+            if not allow_new_entries and in_previews(destination, dir_fd):
+                deny(destination)
+
+        def check_change(path, *args, dir_fd=None, **kwargs):
+            if not allow_new_entries and in_previews(path, dir_fd):
+                deny(path)
+
+        def guard(name, check):
+            def guarded(*args, **kwargs):
+                check(*args, **kwargs)
+                return original[name](*args, **kwargs)
+            return guarded
+
+        def access(path, mode, *, dir_fd=None, **kwargs):
+            if not allow_new_entries and mode & os.W_OK:
+                try:
+                    is_directory = os.path.samestat(original_stat(path, dir_fd=dir_fd), preview_info)
+                except OSError:
+                    is_directory = False
+                if is_directory or in_previews(path, dir_fd):
+                    return False
+            return original["access"](path, mode, dir_fd=dir_fd, **kwargs)
+
+        checks = {
+            "open": check_open, "replace": check_move, "rename": check_move,
+            "unlink": check_removal, "remove": check_removal, "rmdir": check_removal,
+            "link": check_link, "symlink": check_symlink,
+            "mkdir": check_change, "utime": check_change, "chmod": check_change,
+        }
+        with contextlib.ExitStack() as patches:
+            for name, check in checks.items():
+                patches.enter_context(mock.patch.object(os, name, guard(name, check)))
+            patches.enter_context(mock.patch.object(os, "access", access))
+            yield
 
     def test_identical_still_can_refresh_provenance_in_read_only_previews(self):
         self.manifest.write_text("{}", encoding="utf-8")
         self.preview.write_bytes(b"encoded still")
         original_still = self.preview.stat()
+        warnings = []
+        warnings_before_native = []
 
-        with self.simulate_read_only_previews():
-            self.run_render(["aurora"])
+        with self.restrict_previews():
+            with mock.patch.dict(self.render.__globals__, {"warn": warnings.append}):
+                self.run_render(["aurora"], during_native=lambda: warnings_before_native.append(list(warnings)))
 
         manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
         self.assertEqual(manifest["aurora"]["previewSha256"], GALLERY["file_hash"](self.preview))
+        self.assertEqual(self.preview.read_bytes(), b"encoded still")
         self.assertTrue(os.path.samestat(self.preview.stat(), original_still))
+        self.assertEqual(self.preview.stat().st_mtime_ns, original_still.st_mtime_ns)
         self.assertFalse(self.temporary_outputs())
+        self.assertTrue(any(
+            message.startswith("gallery/previews/ is not writable") for message in warnings_before_native[0]
+        ), warnings)
 
     def test_render_can_add_a_still_where_deletion_is_denied(self):
         self.manifest.write_text("{}", encoding="utf-8")
-        preview_info = self.preview.parent.stat()
-        original_unlink = os.unlink
 
-        def unlink(path, *, dir_fd=None):
-            if dir_fd is not None and os.path.samestat(os.fstat(dir_fd), preview_info):
-                raise PermissionError(errno.EPERM, "Operation not permitted", path)
-            return original_unlink(path, dir_fd=dir_fd)
-
-        with mock.patch.object(os, "unlink", side_effect=unlink):
+        with self.restrict_previews(allow_new_entries=True):
             self.run_render(["waves"])
 
         new_still = self.preview.with_name("waves.webp")
@@ -1070,7 +1141,7 @@ class RenderRecoveryTests(unittest.TestCase):
         self.manifest.write_text("{}", encoding="utf-8")
         original_provenance = self.manifest.read_bytes()
 
-        with self.simulate_read_only_previews():
+        with self.restrict_previews():
             with self.assertRaisesRegex(OSError, r"gallery/previews/aurora\.webp: .*Read-only file system"):
                 self.run_render(["aurora"])
 
@@ -1078,6 +1149,74 @@ class RenderRecoveryTests(unittest.TestCase):
         self.assertEqual(self.preview.read_bytes(), b"old still")
         self.assertEqual(self.manifest.read_bytes(), original_provenance)
         self.assertFalse(self.temporary_outputs())
+
+    def prepare_partial_install(self):
+        # In index order: aurora is new, nebula is identical, and waves already exists with
+        # different bytes. Where deletion is denied, aurora installs and waves cannot be replaced.
+        self.index = {"shaders": ["aurora", "nebula", "waves"]}
+        self.preview.unlink()
+        nebula = self.preview.with_name("nebula.webp")
+        nebula.write_bytes(b"encoded still")
+        waves = self.preview.with_name("waves.webp")
+        waves.write_bytes(b"old waves")
+        records = {
+            "nebula": {"previewSha256": GALLERY["file_hash"](nebula), "sourceSha256": "old", "timeSeconds": 1},
+            "waves": {"previewSha256": GALLERY["file_hash"](waves), "sourceSha256": "old", "timeSeconds": 1},
+        }
+        self.manifest.write_text(json.dumps(records), encoding="utf-8")
+        return waves, records
+
+    def test_partial_install_records_installed_stills_in_provenance(self):
+        waves, records = self.prepare_partial_install()
+        warnings = []
+
+        with self.restrict_previews(allow_new_entries=True):
+            with mock.patch.dict(self.render.__globals__, {"warn": warnings.append}):
+                with self.assertRaisesRegex(OSError, r"gallery/previews/waves\.webp: .*Operation not permitted"):
+                    self.run_render()
+
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.assertEqual(set(manifest), {"aurora", "nebula", "waves"})
+        for shader_id in ("aurora", "nebula"):
+            still = self.preview.with_name(f"{shader_id}.webp")
+            self.assertEqual(still.read_bytes(), b"encoded still")
+            self.assertEqual(manifest[shader_id]["previewSha256"], GALLERY["file_hash"](still))
+            self.assertEqual(manifest[shader_id]["timeSeconds"], GALLERY["DEFAULT_TIME"])
+        self.assertEqual(manifest["waves"], records["waves"])
+        self.assertEqual(waves.read_bytes(), b"old waves")
+        self.assertFalse(self.temporary_outputs())
+        self.assertTrue(any(
+            message.startswith("Recorded installed stills in gallery/preview-provenance.json: "
+                               "gallery/previews/aurora.webp.")
+            and "gallery/previews/waves.webp and any stills after it" in message
+            for message in warnings
+        ), warnings)
+
+    def test_failed_partial_provenance_warns_and_keeps_previous_provenance(self):
+        self.prepare_partial_install()
+        original_provenance = self.manifest.read_bytes()
+        original_replace = os.replace
+        warnings = []
+
+        def replace(source, destination, **kwargs):
+            if destination == self.manifest.name:
+                raise OSError(errno.EIO, "I/O error", destination)
+            return original_replace(source, destination, **kwargs)
+
+        with mock.patch.object(os, "replace", replace), self.restrict_previews(allow_new_entries=True):
+            with mock.patch.dict(self.render.__globals__, {"warn": warnings.append}):
+                with self.assertRaisesRegex(OSError, r"gallery/previews/waves\.webp: .*Operation not permitted"):
+                    self.run_render()
+
+        self.assertEqual(self.preview.read_bytes(), b"encoded still")
+        self.assertEqual(self.manifest.read_bytes(), original_provenance)
+        self.assertFalse(self.temporary_outputs())
+        self.assertTrue(any(
+            message.startswith("Installed gallery/previews/aurora.webp but could not record them in "
+                               "gallery/preview-provenance.json: ")
+            and "I/O error" in message
+            for message in warnings
+        ), warnings)
 
     def test_no_temporary_output_exists_during_native_work(self):
         self.run_render(during_native=lambda: self.assertFalse(self.temporary_outputs()))
@@ -1152,7 +1291,7 @@ class RenderRecoveryTests(unittest.TestCase):
                 sync(7)
         fsync.assert_called_once_with(7)
 
-        for error_name in ("ENOTSUP", "EOPNOTSUPP", "EINVAL", "ENOTTY"):
+        for error_name in ("ENOTSUP", "EOPNOTSUPP", "EINVAL", "ENOTTY", "ENOSYS"):
             with self.subTest(error=error_name):
                 unsupported = OSError(getattr(errno, error_name), "unsupported")
                 fcntl_module = SimpleNamespace(F_FULLFSYNC=51, fcntl=mock.Mock(side_effect=unsupported))
@@ -1200,7 +1339,8 @@ class RenderRecoveryTests(unittest.TestCase):
             return target
 
         def full_sync(descriptor, command):
-            if operation == "sync":
+            # Fail only the provenance file's sync, so this subtest cannot pass on another flush.
+            if operation == "sync" and stat.S_ISREG(os.fstat(descriptor).st_mode):
                 raise OSError(errno.ENOSPC, "disk full")
 
         fcntl_module = SimpleNamespace(F_FULLFSYNC=51, fcntl=full_sync)

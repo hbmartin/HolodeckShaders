@@ -241,6 +241,45 @@ def reserve_render_provenance(gallery, cleanup):
     return name, target
 
 
+def stage_render_provenance(gallery, cleanup, provenance):
+    name, target = reserve_render_provenance(gallery, cleanup)
+    path = PROVENANCE_PATH.with_name(name)
+    with close_output(target, path):
+        with file_io(path):
+            target.write(json.dumps(provenance, indent=2, sort_keys=True) + "\n")
+            target.flush()
+            sync_descriptor(target.fileno())
+    return name
+
+
+def install_render_provenance(gallery, staged):
+    replace_render_output(staged, gallery, PROVENANCE_PATH, source_directory=gallery)
+    try:
+        sync_descriptor(gallery)
+    except OSError as error:
+        warn(f"Could not flush {PREVIEW_DIRECTORY.parent}/ to disk after installing {PROVENANCE_PATH}: {error}")
+
+
+def record_installed_stills(gallery, cleanup, previous, provenance, selected, installed, pending):
+    # A later still failed to install. Record the stills already in place, and keep the
+    # previous records for the rest, so provenance still describes the stills on disk.
+    recorded = dict(previous)
+    recorded.update((shader_id, provenance[shader_id]) for shader_id, path in selected if path not in pending)
+    names = ", ".join(str(path) for path in installed)
+    try:
+        install_render_provenance(gallery, stage_render_provenance(gallery, cleanup, recorded))
+    except OSError as error:
+        warn(
+            f"Installed {names} but could not record them in {PROVENANCE_PATH}: {error}. "
+            "Provenance no longer matches those stills. Render them again."
+        )
+    else:
+        warn(
+            f"Recorded installed stills in {PROVENANCE_PATH}: {names}. "
+            f"{pending[0]} and any stills after it keep their previous records."
+        )
+
+
 def check_output_writable(directory, path):
     name = f".shader-gallery.{token_hex(8)}.tmp"
     try:
@@ -263,7 +302,8 @@ def sync_descriptor(descriptor):
             return
         except OSError as error:
             # Filesystems without F_FULLFSYNC report different unsupported-operation errors.
-            if error.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY):
+            # Other errors mean the flush failed, and a later fsync could hide that.
+            if error.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY, errno.ENOSYS):
                 raise
     os.fsync(descriptor)
 
@@ -322,6 +362,8 @@ def render(root, index, args):
             for path in preview_paths:
                 output_is_link(previews, path)
         provenance = read_render_provenance(root, gallery, full_render=len(shader_ids) == len(indexed))
+        # stage_render replaces whole records, so a shallow copy keeps the previous ones.
+        previous = dict(provenance)
         cache = root / ".cache/gallery"
         cache.mkdir(parents=True, exist_ok=True)
         scratch = Path(outputs.enter_context(tempfile.TemporaryDirectory(dir=cache)))
@@ -332,17 +374,17 @@ def render(root, index, args):
         else:
             check_render_device(scratch_device, previews, PREVIEW_DIRECTORY)
         check_output_writable(gallery, PREVIEW_DIRECTORY.parent)
+        # Identical stills need only read access, so a read-only previews directory is not an error yet.
+        if previews is not None and not os.access(PREVIEW_DIRECTORY.name, os.W_OK, dir_fd=gallery):
+            warn(
+                f"{PREVIEW_DIRECTORY}/ is not writable. Render will fail after native work "
+                "if a selected still is new or changed."
+            )
         stage_render(root, shader_ids, preview_times, provenance, scratch)
 
         # Create the temporary provenance file only after native work, so an interrupted
         # render rarely leaves one behind. It is complete on disk before any still moves.
-        staged_manifest, target = reserve_render_provenance(gallery, outputs)
-        staged_path = PROVENANCE_PATH.with_name(staged_manifest)
-        with close_output(target, staged_path):
-            with file_io(staged_path):
-                target.write(json.dumps(provenance, indent=2, sort_keys=True) + "\n")
-                target.flush()
-                sync_descriptor(target.fileno())
+        staged_manifest = stage_render_provenance(gallery, outputs, provenance)
 
         if previews is None:
             try:
@@ -354,13 +396,17 @@ def render(root, index, args):
             previews = outputs.enter_context(open_render_previews(gallery))
             check_render_device(scratch_device, previews, PREVIEW_DIRECTORY)
         changed = [path for path in preview_paths if preview_needs_update(previews, path, scratch / path.name)]
-        for path in changed:
-            replace_render_output(scratch / path.name, previews, path)
-        replace_render_output(staged_manifest, gallery, PROVENANCE_PATH, source_directory=gallery)
-        try:
-            sync_descriptor(gallery)
-        except OSError as error:
-            warn(f"Could not flush {PREVIEW_DIRECTORY.parent}/ to disk after installing {PROVENANCE_PATH}: {error}")
+        for position, path in enumerate(changed):
+            try:
+                replace_render_output(scratch / path.name, previews, path)
+            except OSError:
+                if position:
+                    record_installed_stills(
+                        gallery, outputs, previous, provenance, zip(shader_ids, preview_paths),
+                        changed[:position], changed[position:],
+                    )
+                raise
+        install_render_provenance(gallery, staged_manifest)
 
     print(f"Rendered {len(shader_ids)} gallery stills in {root / PREVIEW_DIRECTORY}")
 

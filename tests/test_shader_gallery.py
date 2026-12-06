@@ -985,32 +985,99 @@ class RenderRecoveryTests(unittest.TestCase):
     def temporary_outputs(self):
         return list((self.root / "gallery").glob("**/.*.tmp"))
 
-    def test_unwritable_output_directory_stops_render_before_native_work(self):
+    def test_unwritable_gallery_stops_render_before_native_work(self):
         original_provenance = self.manifest.read_bytes()
+        gallery_info = self.manifest.parent.stat()
         original_open = os.open
 
-        for relative_path in ("gallery", "gallery/previews"):
-            with self.subTest(relative_path=relative_path):
-                directory_inode = (self.root / relative_path).stat().st_ino
+        def open_entry(path, flags, *args, **kwargs):
+            if str(path).startswith(".shader-gallery."):
+                self.assertTrue(flags & os.O_CREAT)
+                self.assertTrue(flags & os.O_EXCL)
+                self.assertTrue(flags & os.O_NOFOLLOW)
+                self.assertTrue(os.path.samestat(os.fstat(kwargs["dir_fd"]), gallery_info))
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            return original_open(path, flags, *args, **kwargs)
 
-                def open_entry(path, flags, *args, **kwargs):
-                    if str(path).startswith(".shader-gallery.") and os.fstat(kwargs["dir_fd"]).st_ino == directory_inode:
-                        self.assertTrue(flags & os.O_CREAT)
-                        self.assertTrue(flags & os.O_EXCL)
-                        self.assertTrue(flags & os.O_NOFOLLOW)
-                        raise PermissionError(errno.EACCES, "Permission denied", path)
-                    return original_open(path, flags, *args, **kwargs)
+        with mock.patch.object(os, "open", side_effect=open_entry):
+            with self.assertRaises(PermissionError) as caught:
+                self.run_render()
 
-                with mock.patch.object(os, "open", side_effect=open_entry):
-                    with self.assertRaises(PermissionError) as caught:
-                        self.run_render()
+        self.assertEqual(caught.exception.errno, errno.EACCES)
+        self.assertIn("cannot create files in gallery/", str(caught.exception))
+        self.native.assert_not_called()
+        self.assertEqual(self.preview.read_bytes(), b"old still")
+        self.assertEqual(self.manifest.read_bytes(), original_provenance)
+        self.assertFalse(self.temporary_outputs())
 
-                self.assertEqual(caught.exception.errno, errno.EACCES)
-                self.assertIn(f"cannot create files in {relative_path}/", str(caught.exception))
-                self.native.assert_not_called()
-                self.assertEqual(self.preview.read_bytes(), b"old still")
-                self.assertEqual(self.manifest.read_bytes(), original_provenance)
-                self.assertFalse(self.temporary_outputs())
+    @contextlib.contextmanager
+    def simulate_read_only_previews(self):
+        preview_info = self.preview.parent.stat()
+        original_open = os.open
+        original_replace = os.replace
+
+        def is_preview_directory(descriptor):
+            return descriptor is not None and os.path.samestat(os.fstat(descriptor), preview_info)
+
+        def open_entry(path, flags, *args, **kwargs):
+            if flags & os.O_CREAT and is_preview_directory(kwargs.get("dir_fd")):
+                raise OSError(errno.EROFS, "Read-only file system", path)
+            return original_open(path, flags, *args, **kwargs)
+
+        def replace(source, name, *, src_dir_fd, dst_dir_fd):
+            if is_preview_directory(dst_dir_fd):
+                raise OSError(errno.EROFS, "Read-only file system", name)
+            return original_replace(source, name, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+        with mock.patch.object(os, "open", side_effect=open_entry):
+            with mock.patch.object(os, "replace", side_effect=replace):
+                yield
+
+    def test_identical_still_can_refresh_provenance_in_read_only_previews(self):
+        self.manifest.write_text("{}", encoding="utf-8")
+        self.preview.write_bytes(b"encoded still")
+        original_still = self.preview.stat()
+
+        with self.simulate_read_only_previews():
+            self.run_render(["aurora"])
+
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["aurora"]["previewSha256"], GALLERY["file_hash"](self.preview))
+        self.assertTrue(os.path.samestat(self.preview.stat(), original_still))
+        self.assertFalse(self.temporary_outputs())
+
+    def test_render_can_add_a_still_where_deletion_is_denied(self):
+        self.manifest.write_text("{}", encoding="utf-8")
+        preview_info = self.preview.parent.stat()
+        original_unlink = os.unlink
+
+        def unlink(path, *, dir_fd=None):
+            if dir_fd is not None and os.path.samestat(os.fstat(dir_fd), preview_info):
+                raise PermissionError(errno.EPERM, "Operation not permitted", path)
+            return original_unlink(path, dir_fd=dir_fd)
+
+        with mock.patch.object(os, "unlink", side_effect=unlink):
+            self.run_render(["waves"])
+
+        new_still = self.preview.with_name("waves.webp")
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.assertEqual(new_still.read_bytes(), b"encoded still")
+        self.assertEqual(manifest["waves"]["previewSha256"], GALLERY["file_hash"](new_still))
+        self.assertEqual(self.preview.read_bytes(), b"old still")
+        self.assertFalse(self.temporary_outputs())
+
+    def test_denied_still_install_names_the_preview_and_preserves_provenance(self):
+        self.manifest.write_text("{}", encoding="utf-8")
+        original_provenance = self.manifest.read_bytes()
+
+        with self.simulate_read_only_previews():
+            with self.assertRaisesRegex(OSError, r"gallery/previews/aurora\.webp: .*Read-only file system"):
+                self.run_render(["aurora"])
+
+        self.native.assert_called()
+        self.assertEqual(self.preview.read_bytes(), b"old still")
+        self.assertEqual(self.manifest.read_bytes(), original_provenance)
+        self.assertFalse(self.temporary_outputs())
 
     def test_no_temporary_output_exists_during_native_work(self):
         self.run_render(during_native=lambda: self.assertFalse(self.temporary_outputs()))
@@ -1052,11 +1119,12 @@ class RenderRecoveryTests(unittest.TestCase):
     def test_directory_sync_failure_warns_after_installing_outputs(self):
         warnings = []
 
-        def sync(descriptor):
+        def full_sync(descriptor, command):
             if stat.S_ISDIR(os.fstat(descriptor).st_mode):
                 raise OSError(errno.EIO, "I/O error")
 
-        with mock.patch.dict(self.render.__globals__, {"sync_descriptor": sync, "warn": warnings.append}):
+        fcntl_module = SimpleNamespace(F_FULLFSYNC=51, fcntl=full_sync)
+        with mock.patch.dict(self.render.__globals__, {"fcntl": fcntl_module, "warn": warnings.append}):
             self.run_render()
 
         self.assert_provenance_rebuilt()
@@ -1065,30 +1133,53 @@ class RenderRecoveryTests(unittest.TestCase):
             for message in warnings
         ), warnings)
 
-    def test_sync_prefers_a_full_drive_flush_and_falls_back_to_fsync(self):
+    def test_sync_prefers_a_full_drive_flush(self):
         sync = GALLERY["sync_descriptor"]
-        platforms = {
-            "full sync": SimpleNamespace(F_FULLFSYNC=51, fcntl=mock.Mock()),
-            "full sync unsupported": SimpleNamespace(
-                F_FULLFSYNC=51, fcntl=mock.Mock(side_effect=OSError(errno.ENOTSUP, "unsupported")),
-            ),
-            "no full sync": SimpleNamespace(),
-        }
+        fcntl_module = SimpleNamespace(F_FULLFSYNC=51, fcntl=mock.Mock())
 
-        for platform, fcntl_module in platforms.items():
-            with self.subTest(platform=platform):
+        with mock.patch.dict(sync.__globals__, {"fcntl": fcntl_module}):
+            with mock.patch.object(os, "fsync") as fsync:
+                sync(7)
+
+        fcntl_module.fcntl.assert_called_once_with(7, 51)
+        fsync.assert_not_called()
+
+    def test_sync_falls_back_only_when_full_drive_flush_is_unavailable(self):
+        sync = GALLERY["sync_descriptor"]
+
+        with mock.patch.dict(sync.__globals__, {"fcntl": SimpleNamespace()}):
+            with mock.patch.object(os, "fsync") as fsync:
+                sync(7)
+        fsync.assert_called_once_with(7)
+
+        for error_name in ("ENOTSUP", "EOPNOTSUPP", "EINVAL", "ENOTTY"):
+            with self.subTest(error=error_name):
+                unsupported = OSError(getattr(errno, error_name), "unsupported")
+                fcntl_module = SimpleNamespace(F_FULLFSYNC=51, fcntl=mock.Mock(side_effect=unsupported))
                 with mock.patch.dict(sync.__globals__, {"fcntl": fcntl_module}):
                     with mock.patch.object(os, "fsync") as fsync:
                         sync(7)
 
-                if hasattr(fcntl_module, "fcntl"):
-                    fcntl_module.fcntl.assert_called_once_with(7, 51)
-                if platform == "full sync":
-                    fsync.assert_not_called()
-                else:
-                    fsync.assert_called_once_with(7)
+                fcntl_module.fcntl.assert_called_once_with(7, 51)
+                fsync.assert_called_once_with(7)
 
-    def test_provenance_write_sync_or_close_failure_preserves_installed_stills(self):
+    def test_sync_propagates_full_drive_flush_errors(self):
+        sync = GALLERY["sync_descriptor"]
+
+        for error_code in (errno.EIO, errno.ENOSPC):
+            with self.subTest(errno=error_code):
+                error = OSError(error_code, os.strerror(error_code))
+                fcntl_module = SimpleNamespace(F_FULLFSYNC=51, fcntl=mock.Mock(side_effect=error))
+                with mock.patch.dict(sync.__globals__, {"fcntl": fcntl_module}):
+                    with mock.patch.object(os, "fsync") as fsync:
+                        with self.assertRaises(OSError) as caught:
+                            sync(7)
+
+                self.assertIs(caught.exception, error)
+                fcntl_module.fcntl.assert_called_once_with(7, 51)
+                fsync.assert_not_called()
+
+    def test_provenance_write_flush_sync_or_close_failure_preserves_installed_stills(self):
         original_entries = set(self.manifest.parent.iterdir())
         original_provenance = self.manifest.read_bytes()
 
@@ -1102,17 +1193,20 @@ class RenderRecoveryTests(unittest.TestCase):
 
             if operation == "write":
                 target.write.side_effect = OSError(errno.ENOSPC, "disk full")
+            elif operation == "flush":
+                target.flush.side_effect = OSError(errno.ENOSPC, "disk full")
             elif operation == "close":
                 target.close.side_effect = fail_close
             return target
 
-        def sync_provenance(descriptor):
+        def full_sync(descriptor, command):
             if operation == "sync":
                 raise OSError(errno.ENOSPC, "disk full")
 
-        for operation in ("write", "sync", "close"):
+        fcntl_module = SimpleNamespace(F_FULLFSYNC=51, fcntl=full_sync)
+        for operation in ("write", "flush", "sync", "close"):
             with self.subTest(operation=operation):
-                with mock.patch.dict(self.render.__globals__, {"open": open_provenance, "sync_descriptor": sync_provenance}):
+                with mock.patch.dict(self.render.__globals__, {"open": open_provenance, "fcntl": fcntl_module}):
                     with self.assertRaises(OSError) as caught:
                         self.run_render()
 

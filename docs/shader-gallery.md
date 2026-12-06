@@ -16,16 +16,18 @@ Build and serve the gallery locally. The site builder works on macOS and Linux a
 
 ```sh
 python3 -I tools/shader_gallery.py build
-python3 -m http.server --bind 127.0.0.1 --directory dist 8000
+python3 -m http.server --bind 127.0.0.1 --directory dist/HolodeckShaders 8000
 ```
 
-Open [the local gallery](http://127.0.0.1:8000/HolodeckShaders/). Commit the reviewed WebP stills from `gallery/previews/` and the updated `gallery/preview-provenance.json` with the matching source changes. The render command records each selected still's assembled-source hash, WebP hash, and frame time. If the provenance file cannot be parsed as a JSON object with unique keys, render every indexed shader to rebuild it. Run `render` without `--shader` or list every indexed ID with repeated `--shader` flags. Refresh stills when a shader, one of its declared shared sources, or its timestamp changes. Remove its still, provenance record, and any timestamp override when a shader leaves the index. Raw renders and the generated site stay in ignored storage.
+Open [the local gallery](http://127.0.0.1:8000/). If backup cleanup warns after a successful build, you can delete the reported backup once you confirm the new site works.
+
+Commit the reviewed WebP stills from `gallery/previews/` and the updated `gallery/preview-provenance.json` with the matching source changes. The render command records each selected still's assembled-source hash, WebP hash, and frame time. If the provenance file cannot be parsed as a JSON object with unique keys, render every indexed shader to rebuild it. Run `render` without `--shader` or list every indexed ID with repeated `--shader` flags. Refresh stills when a shader, one of its declared shared sources, or its timestamp changes. Remove its still, provenance record, and any timestamp override when a shader leaves the index. Raw renders and the generated site stay in ignored storage.
 
 The build warns when a still has missing or mismatched provenance and keeps it visible. It also reports preview files and records for shaders that have left the index. A card with no still shows its metadata palette and keeps its download available. **View shader body** links to the build's Git commit. Local builds warn about uncommitted shader inputs, and links from unpublished commits may become available after push.
 
-Both commands require unique JSON keys in `index.json`, a nonempty shader list, a default shader from that list, and valid, unique collection IDs. If a shader ID repeats in the catalog list or within a collection, `build` warns and keeps the first occurrence in order. `render` rejects the repeat before native preflight, and full library validation also rejects it.
+Both commands require unique JSON keys in `index.json`, a nonempty shader list, a default shader from that list, and valid, unique collection IDs. Each collection must have at least one member, and each member must be an indexed shader ID. If a shader ID repeats in the catalog list or within a collection, `build` warns and keeps the first occurrence in order. `render` rejects the repeat before native preflight, and full library validation also rejects it.
 
-Pages uses the gallery builder’s catalog checks. The separate library validation workflow also requires a nonempty collection description and caps collection names at 200 characters, collections at 100, indexed shaders at 500, and members per collection at 500.
+Pages uses the gallery builder’s catalog checks. The separate library validation workflow also requires a nonempty description of at most 2,000 characters for each collection. It caps collection names at 200 characters, collections at 100, indexed shaders at 500, and members per collection at 500.
 
 ## Publish
 

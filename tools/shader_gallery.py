@@ -22,17 +22,23 @@ MAX_METAL_TIME = 3.4028234663852886e38
 PROVENANCE_FILENAME = "preview-provenance.json"
 DUPLICATE_TIMESTAMP = object()
 SHADER_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+KEY_REPR = reprlib.Repr()
+KEY_REPR.maxstring = 120
 
 
-def read_json(path, *, object_pairs_hook=None):
-    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=object_pairs_hook)
+def read_json(path, *, object_pairs_hook=None, parse_int=int):
+    contents = path.read_text(encoding="utf-8")
+    try:
+        return json.loads(contents, object_pairs_hook=object_pairs_hook, parse_int=parse_int)
+    except RecursionError as error:
+        raise ValueError("JSON nesting is too deep") from error
 
 
 def unique_object(pairs):
     values = {}
     for key, value in pairs:
         if key in values:
-            raise ValueError(f"duplicate key {reprlib.repr(key)}")
+            raise ValueError(f"duplicate key {KEY_REPR.repr(key)}")
         values[key] = value
     return values
 
@@ -46,9 +52,7 @@ def timestamp_object(pairs):
 
 def read_preview_config(path, *, object_pairs_hook=unique_object, parse_int=int):
     try:
-        config = json.loads(
-            path.read_text(encoding="utf-8"), object_pairs_hook=object_pairs_hook, parse_int=parse_int,
-        )
+        config = read_json(path, object_pairs_hook=object_pairs_hook, parse_int=parse_int)
         if not isinstance(config, dict):
             raise ValueError("expected a JSON object")
     except ValueError as error:
@@ -67,7 +71,7 @@ def read_preview_times(gallery, indexed, *, warn=None):
     times = read_preview_config(path, object_pairs_hook=timestamp_object, parse_int=float)
     unknown = set(times) - set(indexed)
     if unknown:
-        message = f"{path.name}: unknown indexed shaders: {', '.join(sorted(unknown))}"
+        message = f"{path.name}: unknown indexed shaders: {format_keys(unknown)}"
         if warn is None:
             raise ValueError(message)
         warn(message)
@@ -189,6 +193,35 @@ def render(root, index, args):
     print(f"Rendered {len(shader_ids)} gallery stills in {previews}")
 
 
+def read_gallery_metadata(root, path, *, has_preview):
+    try:
+        metadata = read_json(root / path)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{path}: {error}") from error
+
+    if not isinstance(metadata, dict):
+        raise ValueError(f"{path}: expected a JSON object")
+    required_fields = ("name", "shared") if has_preview else ("name", "shared", "colors")
+    for field in required_fields:
+        if field not in metadata:
+            raise ValueError(f"{path}: missing field {field!r}")
+    for field in ("name", "description"):
+        if not isinstance(metadata.get(field, ""), str):
+            raise ValueError(f"{path}: {field} must be a string")
+    shared = metadata["shared"]
+    if not isinstance(shared, list) or not all(isinstance(part, str) for part in shared):
+        raise ValueError(f"{path}: shared must be a list of strings")
+    if not has_preview:
+        colors = metadata["colors"]
+        if not isinstance(colors, list) or len(colors) != 2 or any(
+            not isinstance(rgb, list) or len(rgb) != 3 or any(
+                type(channel) not in (int, float) or not 0 <= channel <= 1 for channel in rgb
+            ) for rgb in colors
+        ):
+            raise ValueError(f"{path}: colors must contain two RGB triplets with channels from 0 to 1")
+    return metadata
+
+
 def card(metadata, shader_id, has_preview, revision):
     name = html.escape(metadata["name"])
     description = html.escape(metadata.get("description", ""))
@@ -301,12 +334,8 @@ def uncommitted_inputs(root, metadata_by_id):
     paths = ["index.json", "shader_checker.lock.json"]
     shared = set()
     for shader_id, metadata in metadata_by_id.items():
-        metadata_path = f"shaders/{shader_id}/metadata.json"
-        paths.extend((f"shaders/{shader_id}/body.metal", metadata_path))
-        parts = metadata.get("shared")
-        if not isinstance(parts, list) or not all(isinstance(part, str) for part in parts):
-            raise ValueError(f"{metadata_path}: shared must be a list of strings")
-        shared.update(parts)
+        paths.extend((f"shaders/{shader_id}/body.metal", f"shaders/{shader_id}/metadata.json"))
+        shared.update(metadata["shared"])
     paths.extend(f"shared/{part}.metal" for part in sorted(shared))
     return subprocess.check_output(
         ["git", "-C", str(root), "--literal-pathspecs", "status", "--porcelain=v1",
@@ -335,6 +364,10 @@ def write_warning_summary(warnings, *, failed=False):
 
 def valid_id(value):
     return isinstance(value, str) and len(value) <= 100 and SHADER_ID_PATTERN.fullmatch(value) is not None
+
+
+def format_keys(keys):
+    return ", ".join(key if valid_id(key) else KEY_REPR.repr(key) for key in sorted(keys))
 
 
 def unique_shader_ids(shader_ids, field, report_warning):
@@ -485,7 +518,7 @@ def build_site(root, index, build_warning, checker_artifact):
     }
     orphans = (set(preview_files) | set(provenance)) - set(indexed)
     if orphans:
-        build_warning(f"Remove preview files or provenance for unindexed shaders: {', '.join(sorted(orphans))}.")
+        build_warning(f"Remove preview files or provenance for unindexed shaders: {format_keys(orphans)}.")
 
     destination = root / "dist/HolodeckShaders"
     destination.parent.mkdir(exist_ok=True)
@@ -519,7 +552,9 @@ def build_site(root, index, build_warning, checker_artifact):
 
         for shader_id in indexed:
             assembled = sources / f"{shader_id}.metal"
+            preview = preview_files.get(shader_id)
             metadata_path = Path("shaders") / shader_id / "metadata.json"
+            metadata = read_gallery_metadata(root, metadata_path, has_preview=preview is not None)
             try:
                 subprocess.run(
                     [sys.executable, "-I", str(checker), "assemble", str(root), "shader", shader_id,
@@ -528,10 +563,8 @@ def build_site(root, index, build_warning, checker_artifact):
                 )
             except subprocess.CalledProcessError as error:
                 raise ValueError(
-                    f"Could not assemble shader {shader_id!r} (metadata {metadata_path},"
-                    f" {process_status(error.returncode)})"
+                    f"Could not assemble shader {shader_id!r} ({process_status(error.returncode)})"
                 ) from error
-            preview = preview_files.get(shader_id)
             if preview is not None:
                 published_preview = previews / preview.name
                 shutil.copyfile(preview, published_preview)
@@ -539,12 +572,8 @@ def build_site(root, index, build_warning, checker_artifact):
                 issue = preview_issue(assembled, published_preview, provenance.get(shader_id), time)
                 if issue:
                     build_warning(f"{shader_id}: {issue}. Rerender the still.")
-            try:
-                metadata = read_json(root / metadata_path)
-                cards.append(card(metadata, shader_id, preview is not None, revision))
-            except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError) as error:
-                raise ValueError(f"{metadata_path}: {error}") from error
             metadata_by_id[shader_id] = metadata
+            cards.append(card(metadata, shader_id, preview is not None, revision))
 
         if uncommitted_inputs(root, metadata_by_id):
             build_warning(f"Local shader inputs have uncommitted changes. Shader body links reference {revision}.")

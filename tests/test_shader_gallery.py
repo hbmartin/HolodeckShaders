@@ -13,6 +13,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -23,6 +24,14 @@ GALLERY = runpy.run_path(str(ROOT / "tools/shader_gallery.py"))
 
 
 class PreviewTimesTests(unittest.TestCase):
+    def test_missing_config_names_the_checkout_relative_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaises(FileNotFoundError) as caught:
+                GALLERY["read_preview_times"](root, ["aurora"])
+            self.assertEqual(caught.exception.filename, "gallery/preview-times.json")
+            self.assertEqual(GALLERY["read_provenance"](root), {})
+
     def test_reads_optional_overrides(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -109,6 +118,15 @@ class InputFileTests(unittest.TestCase):
                     with self.assertRaisesRegex(OSError, "expected a regular file"):
                         GALLERY["read_json"](root, Path("index.json"))
                     reader.assert_not_called()
+
+    def test_regular_descriptor_is_blocking_when_read(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "input").write_bytes(b"contents")
+            with GALLERY["open_input_directory"](root, Path()) as parent:
+                with GALLERY["open_regular_input"](parent, "input") as source:
+                    self.assertTrue(os.get_blocking(source.fileno()))
+                    self.assertEqual(source.read(), b"contents")
 
 
 class PreviewProvenanceTests(unittest.TestCase):
@@ -253,11 +271,9 @@ class BuildSummaryTests(unittest.TestCase):
             "colors": [[0, 0, 0], [1, 1, 1]],
         }), encoding="utf-8")
 
-    def run_build(self, *, checker_artifact=None, run=None):
-        def assemble(command, *, check, **kwargs):
-            if command[3] == "assemble":
-                Path(command[-1]).write_text("assembled Metal", encoding="utf-8")
-            return subprocess.CompletedProcess(command, 0)
+    def run_build(self, *, checker_artifact=None, run=None, assembly=None):
+        def assemble(command, shader_id):
+            Path(command[-1]).write_text("assembled Metal", encoding="utf-8")
 
         outputs = ["revision"]
         if checker_artifact is None:
@@ -266,7 +282,8 @@ class BuildSummaryTests(unittest.TestCase):
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.summary)}))
             lookup = stack.enter_context(mock.patch.object(GALLERY["subprocess"], "check_output", side_effect=outputs))
-            stack.enter_context(mock.patch.object(GALLERY["subprocess"], "run", side_effect=run or assemble))
+            stack.enter_context(mock.patch.object(subprocess, "run", side_effect=run))
+            stack.enter_context(mock.patch.dict(GALLERY["build"].__globals__, {"run_assembly": assembly or assemble}))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             self.stderr = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
             GALLERY["build"](self.root, checker_artifact=checker_artifact)
@@ -276,6 +293,8 @@ class BuildSummaryTests(unittest.TestCase):
         self.run_build()
 
         self.assertTrue((self.root / "dist/HolodeckShaders/index.html").is_file())
+        for name in ("style.css", "gallery.js"):
+            self.assertEqual((self.site / name).read_bytes(), (self.gallery / name).read_bytes())
         content = self.summary.read_text(encoding="utf-8")
         self.assertIn("unknown indexed shaders: unlisted", content)
         self.assertNotIn("Gallery build failed", content)
@@ -299,6 +318,28 @@ class BuildSummaryTests(unittest.TestCase):
         self.assertIn("Preview pending", (self.site / "index.html").read_text(encoding="utf-8"))
         self.assertIn("Skipping preview 'gallery/previews/aurora.webp'", self.stderr.getvalue())
         self.assertIn("gallery/previews/aurora.webp", self.summary.read_text(encoding="utf-8"))
+
+    def test_rejected_static_asset_preserves_the_previous_site(self):
+        self.site.mkdir(parents=True)
+        previous_page = self.site / "index.html"
+        previous_page.write_text("previous gallery", encoding="utf-8")
+        open_file = os.open
+
+        for asset in ("style.css", "gallery.js"):
+            with self.subTest(asset=asset):
+                def reject_asset(path, flags, *args, **kwargs):
+                    if path == asset:
+                        self.assertTrue(flags & os.O_NOFOLLOW)
+                        self.assertIn("dir_fd", kwargs)
+                        raise OSError(errno.ELOOP, "linked asset", path)
+                    return open_file(path, flags, *args, **kwargs)
+
+                with mock.patch.object(os, "open", side_effect=reject_asset):
+                    with self.assertRaisesRegex(OSError, f"gallery/{asset}"):
+                        self.run_build()
+                self.assertEqual(previous_page.read_text(encoding="utf-8"), "previous gallery")
+                self.assertFalse((self.site / asset).exists())
+                self.assertIn("Gallery build failed", self.summary.read_text(encoding="utf-8"))
 
     def test_rejected_index_preserves_previous_site(self):
         previous_page = self.site / "index.html"
@@ -353,37 +394,33 @@ class BuildSummaryTests(unittest.TestCase):
         }), encoding="utf-8")
         self.write_shader_metadata("waves")
 
-        def run(command, *, check, stderr=None, **kwargs):
+        def run(command, *, check):
             self.assertTrue(check)
-            if command[3] == "verify-artifact":
-                staged = Path(command[-1])
-                self.assertEqual(command, [
-                    sys.executable, "-I", str(self.root / "tools/checker_bootstrap.py"),
-                    "verify-artifact", "--artifact", str(staged),
-                ])
-                self.assertNotEqual(staged, self.artifact)
-                self.assertEqual(staged.read_bytes(), self.artifact.read_bytes())
-                verified.append(staged)
-            else:
-                self.assertEqual(command[3], "assemble")
-                self.assertEqual(stderr, subprocess.PIPE)
-                checker = Path(command[2])
-                self.assertEqual(verified, [checker])
-                shader_id = command[6]
-                output = checker.parent / "site/sources" / f"{shader_id}.metal"
-                self.assertEqual(command, [
-                    sys.executable, "-I", str(checker), "assemble", str(self.root), "shader", shader_id,
-                    "--output", str(output),
-                ])
-                output.write_text("assembled Metal", encoding="utf-8")
-                assembled.append(shader_id)
-            return subprocess.CompletedProcess(command, 0)
+            staged = Path(command[-1])
+            self.assertEqual(command, [
+                sys.executable, "-I", str(self.root / "tools/checker_bootstrap.py"),
+                "verify-artifact", "--artifact", str(staged),
+            ])
+            self.assertNotEqual(staged, self.artifact)
+            self.assertEqual(staged.read_bytes(), self.artifact.read_bytes())
+            verified.append(staged)
+
+        def assemble(command, shader_id):
+            checker = Path(command[2])
+            self.assertEqual(verified, [checker])
+            output = checker.parent / "site/sources" / f"{shader_id}.metal"
+            self.assertEqual(command, [
+                sys.executable, "-I", str(checker), "assemble", str(self.root), "shader", shader_id,
+                "--output", str(output),
+            ])
+            output.write_text("assembled Metal", encoding="utf-8")
+            assembled.append(shader_id)
 
         for checker_artifact in (None, self.artifact):
             with self.subTest(checker_artifact=checker_artifact):
                 verified = []
                 assembled = []
-                lookups = self.run_build(checker_artifact=checker_artifact, run=run)
+                lookups = self.run_build(checker_artifact=checker_artifact, run=run, assembly=assemble)
                 prepare_commands = [command[-1] for command in lookups if command[0] != "git"]
                 self.assertEqual(prepare_commands, ["prepare"] if checker_artifact is None else [])
                 self.assertEqual(assembled, indexed)
@@ -418,24 +455,69 @@ class BuildSummaryTests(unittest.TestCase):
                 self.assertIn("Gallery build failed", self.summary.read_text(encoding="utf-8"))
                 self.summary.unlink()
 
-    def test_assembly_failure_keeps_full_stderr_and_summarizes_the_cause(self):
+    def test_assembly_streams_stderr_and_summarizes_the_final_error(self):
+        marker = self.root / "received-progress"
         diagnostic = "holodeck-shader-check: Missing name/description for <aurora>\n"
-        stderr = diagnostic + "é" * 1100 + "\nend of checker output\n"
+        progress = "starting assembly"
+        remainder = "\n" + "é" * 1100 + "\n" + diagnostic
+        script = """
+import os
+from pathlib import Path
+import sys
+import time
 
-        def reject(command, *, check, **kwargs):
-            if command[3] == "assemble":
-                self.assertEqual(kwargs["stderr"], subprocess.PIPE)
-                raise subprocess.CalledProcessError(1, command, stderr=stderr)
+marker = Path(sys.argv[1])
+os.write(2, sys.argv[2].encode('utf-8'))
+deadline = time.monotonic() + 5
+while not marker.exists():
+    if time.monotonic() >= deadline:
+        sys.exit(99)
+    time.sleep(0.01)
+os.write(2, sys.argv[3].encode('utf-8'))
+sys.exit(1)
+"""
+
+        def assemble(command, shader_id):
+            def flushed():
+                if self.stderr.getvalue().endswith(progress):
+                    marker.touch()
+
+            with mock.patch.object(self.stderr, "flush", side_effect=flushed):
+                GALLERY["run_assembly"](
+                    [sys.executable, "-I", "-c", script, str(marker), progress, remainder], shader_id,
+                )
 
         with self.assertRaisesRegex(ValueError, r"^Could not assemble shader 'aurora' \(exit status 1\)$"):
-            self.run_build(run=reject)
-        self.assertTrue(self.stderr.getvalue().endswith(stderr))
+            self.run_build(assembly=assemble)
+        self.assertTrue(self.stderr.getvalue().endswith(progress + remainder))
         summary = self.summary.read_text(encoding="utf-8")
         self.assertIn("Gallery build failed", summary)
         self.assertIn("Could not assemble shader &#x27;aurora&#x27; (exit status 1)", summary)
         self.assertIn(html.escape(diagnostic.strip()), summary)
-        self.assertIn("Checker output truncated", summary)
-        self.assertNotIn("end of checker output", summary)
+        self.assertIn("Start of checker output truncated", summary)
+        self.assertNotIn(progress, summary)
+        self.assertLess(len(summary.encode("utf-8")), GALLERY["CHECKER_SUMMARY_LIMIT"] + 600)
+
+    def test_assembly_drains_queued_stderr_without_waiting_for_an_inherited_writer(self):
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb") as stderr, os.fdopen(writer, "wb", buffering=0) as inherited:
+            inherited.write(b"final error\n")
+            checker = mock.Mock(stderr=stderr)
+            checker.poll.return_value = checker.wait.return_value = 1
+            watchdog = threading.Timer(5, inherited.close)
+            watchdog.start()
+            try:
+                with mock.patch.object(subprocess, "Popen") as popen, contextlib.redirect_stderr(io.StringIO()) as log:
+                    popen.return_value.__enter__.return_value = checker
+                    with self.assertRaises(GALLERY["AssemblyError"]) as caught:
+                        GALLERY["run_assembly"](["checker"], "aurora")
+                self.assertFalse(inherited.closed)
+                self.assertEqual(log.getvalue(), "final error\n")
+                self.assertIn("final error", caught.exception.summary)
+                checker.kill.assert_not_called()
+            finally:
+                watchdog.cancel()
+                watchdog.join()
 
     def test_invalid_metadata_stops_before_assembly_and_keeps_the_previous_site(self):
         previous_page = self.site / "index.html"
@@ -536,6 +618,7 @@ class BuildSummaryTests(unittest.TestCase):
             ({**self.collection, "id": "a" * 101}, r"\[0\]\.id must be"),
             ({**self.collection, "id": "all"}, r"\[0\]\.id: 'all' is reserved"),
             ({**self.collection, "name": ""}, r"\[0\]\.name"),
+            ({**self.collection, "name": "\ud800"}, r"\[0\]\.name must be valid UTF-8 text"),
             ({**self.collection, "shaderIDs": "aurora"}, r"\[0\]\.shaderIDs"),
             ({**self.collection, "shaderIDs": ["unlisted"]}, r"\[0\]\.shaderIDs"),
         ):
@@ -683,7 +766,7 @@ class BuildSummaryTests(unittest.TestCase):
     def test_late_failure_keeps_collected_warnings_in_summary(self):
         (self.gallery / "style.css").unlink()
 
-        with self.assertRaisesRegex(FileNotFoundError, r"style\.css"):
+        with self.assertRaisesRegex(FileNotFoundError, r"gallery/style\.css"):
             self.run_build()
 
         content = self.summary.read_text(encoding="utf-8")
@@ -717,10 +800,30 @@ class RenderRecoveryTests(unittest.TestCase):
             if command[0] == "/test/cwebp":
                 Path(command[-1]).write_bytes(b"encoded still")
 
+        self.native = mock.Mock(side_effect=fake_run)
         with mock.patch.object(GALLERY["shutil"], "which", side_effect=lambda name: f"/test/{name}"):
-            with mock.patch.object(GALLERY["subprocess"], "run", side_effect=fake_run):
+            with mock.patch.object(GALLERY["subprocess"], "run", self.native):
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     self.render(self.root, self.index, SimpleNamespace(shader=selected))
+
+    @contextlib.contextmanager
+    def simulate_link_outputs(self, *paths):
+        original_stat = os.stat
+        original_open = os.open
+        names = {path.name for path in paths}
+
+        def stat_entry(path, *, dir_fd=None, follow_symlinks=True):
+            if dir_fd is not None and path in names:
+                self.assertFalse(follow_symlinks)
+                return SimpleNamespace(st_mode=stat.S_IFLNK)
+            return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+        def open_entry(path, flags, *args, **kwargs):
+            self.assertNotIn(path, names)
+            return original_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(os, "stat", side_effect=stat_entry), mock.patch.object(os, "open", side_effect=open_entry):
+            yield
 
     def assert_provenance_rebuilt(self):
         manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
@@ -744,6 +847,61 @@ class RenderRecoveryTests(unittest.TestCase):
             self.run_render(["aurora"])
         self.assertEqual(self.preview.read_bytes(), b"old still")
         self.assertEqual(self.manifest.read_text(encoding="utf-8"), "{")
+
+    def test_full_render_replaces_link_entries_through_the_verified_directories(self):
+        self.preview.write_bytes(b"encoded still")
+        destination_dirs = {
+            self.preview.name: self.preview.parent.stat().st_ino,
+            self.manifest.name: self.manifest.parent.stat().st_ino,
+        }
+        original_replace = os.replace
+        replaced = set()
+
+        def replace(source, name, *, dst_dir_fd):
+            if name in destination_dirs:
+                self.assertEqual(os.fstat(dst_dir_fd).st_ino, destination_dirs[name])
+                replaced.add(name)
+            return original_replace(source, name, dst_dir_fd=dst_dir_fd)
+
+        with self.simulate_link_outputs(self.preview, self.manifest):
+            with mock.patch.object(os, "replace", side_effect=replace):
+                self.run_render(["waves", "aurora"])
+
+        self.assertEqual(replaced, set(destination_dirs))
+        self.assert_provenance_rebuilt()
+
+    def test_partial_render_rejects_a_provenance_link_before_native_work(self):
+        with self.simulate_link_outputs(self.manifest):
+            with self.assertRaisesRegex(ValueError, r"gallery/preview-provenance\.json: .*Omit --shader"):
+                self.run_render(["aurora"])
+
+        self.native.assert_not_called()
+        self.assertEqual(self.preview.read_bytes(), b"old still")
+
+    def test_render_rejects_a_linked_preview_directory_before_native_work(self):
+        original_open = os.open
+
+        def open_entry(path, flags, *args, **kwargs):
+            if path == "previews":
+                self.assertTrue(flags & os.O_NOFOLLOW)
+                self.assertTrue(flags & os.O_DIRECTORY)
+                self.assertIn("dir_fd", kwargs)
+                raise OSError(errno.ELOOP, "linked directory", path)
+            return original_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=open_entry):
+            with self.assertRaisesRegex(OSError, r"gallery/previews"):
+                self.run_render()
+
+        self.native.assert_not_called()
+
+    def test_render_creates_a_missing_preview_directory_after_staging(self):
+        self.preview.unlink()
+        self.preview.parent.rmdir()
+
+        self.run_render()
+
+        self.assert_provenance_rebuilt()
 
     def test_missing_source_leaves_existing_outputs_intact(self):
         with self.assertRaisesRegex(ValueError, "aurora: native renderer did not produce source.metal"):

@@ -4,6 +4,7 @@ import argparse
 from array import array
 import codecs
 from contextlib import contextmanager, ExitStack, nullcontext, suppress
+import errno
 import fcntl
 import hashlib
 import html
@@ -260,8 +261,10 @@ def sync_descriptor(descriptor):
         try:
             fcntl.fcntl(descriptor, full_sync)
             return
-        except OSError:
-            pass
+        except OSError as error:
+            # Filesystems without F_FULLFSYNC report different unsupported-operation errors.
+            if error.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY):
+                raise
     os.fsync(descriptor)
 
 
@@ -329,8 +332,6 @@ def render(root, index, args):
         else:
             check_render_device(scratch_device, previews, PREVIEW_DIRECTORY)
         check_output_writable(gallery, PREVIEW_DIRECTORY.parent)
-        if previews is not None:
-            check_output_writable(previews, PREVIEW_DIRECTORY)
         stage_render(root, shader_ids, preview_times, provenance, scratch)
 
         # Create the temporary provenance file only after native work, so an interrupted

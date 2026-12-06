@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import html
 import importlib
 import io
@@ -8,6 +9,7 @@ from pathlib import Path
 import runpy
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,10 +25,12 @@ GALLERY = runpy.run_path(str(ROOT / "tools/shader_gallery.py"))
 class PreviewTimesTests(unittest.TestCase):
     def test_reads_optional_overrides(self):
         with tempfile.TemporaryDirectory() as directory:
-            gallery = Path(directory)
+            root = Path(directory)
+            gallery = root / "gallery"
+            gallery.mkdir()
             (gallery / "preview-times.json").write_text('{"aurora": 2.5}', encoding="utf-8")
 
-            times = GALLERY["read_preview_times"](gallery, ["aurora", "waves"])
+            times = GALLERY["read_preview_times"](root, ["aurora", "waves"])
 
             self.assertEqual(times, {"aurora": 2.5})
             self.assertEqual(times.get("waves", GALLERY["DEFAULT_TIME"]), 3)
@@ -46,31 +50,65 @@ class PreviewTimesTests(unittest.TestCase):
             ('{"aurora":' + "9" * 1000 + "}", "timestamp for 'aurora'"),
         ]
         with tempfile.TemporaryDirectory() as directory:
-            gallery = Path(directory)
+            root = Path(directory)
+            gallery = root / "gallery"
+            gallery.mkdir()
             path = gallery / "preview-times.json"
             for content, diagnostic in samples:
                 with self.subTest(diagnostic=diagnostic):
                     path.write_text(content, encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, rf"preview-times\.json: {diagnostic}"):
-                        GALLERY["read_preview_times"](gallery, ["aurora"])
+                        GALLERY["read_preview_times"](root, ["aurora"])
 
 
     def test_build_keeps_valid_times_when_some_entries_are_bad(self):
         with tempfile.TemporaryDirectory() as directory:
-            gallery = Path(directory)
+            root = Path(directory)
+            gallery = root / "gallery"
+            gallery.mkdir()
             (gallery / "preview-times.json").write_text(
                 '{"aurora": 1, "aurora": 2, "waves": 4, "plasma": -1, "unlisted": 3}',
                 encoding="utf-8",
             )
             warnings = []
 
-            times = GALLERY["read_preview_times"](gallery, ["aurora", "waves", "plasma"], warn=warnings.append)
+            times = GALLERY["read_preview_times"](root, ["aurora", "waves", "plasma"], warn=warnings.append)
 
             self.assertEqual(times, {"aurora": None, "waves": 4, "plasma": None})
             self.assertEqual(len(warnings), 3)
             self.assertIn("unknown indexed shaders: unlisted", warnings[0])
             self.assertIn("Skipping the frame time check for aurora", warnings[1])
             self.assertIn("Skipping the frame time check for plasma", warnings[2])
+
+
+class InputFileTests(unittest.TestCase):
+    def test_json_opens_each_parent_without_following_links(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = Path("shaders/aurora/metadata.json")
+            (root / path).parent.mkdir(parents=True)
+            (root / path).write_text('{"name": "Aurora"}', encoding="utf-8")
+
+            with mock.patch.object(os, "open", wraps=os.open) as opened:
+                self.assertEqual(GALLERY["read_json"](root, path), {"name": "Aurora"})
+
+        self.assertEqual([call.args[0] for call in opened.call_args_list], [root, *path.parts])
+        for call in opened.call_args_list:
+            self.assertTrue(call.args[1] & os.O_NOFOLLOW)
+        for call in opened.call_args_list[:-1]:
+            self.assertTrue(call.args[1] & os.O_DIRECTORY)
+        self.assertTrue(opened.call_args.args[1] & os.O_NONBLOCK)
+        self.assertTrue(all("dir_fd" in call.kwargs for call in opened.call_args_list[1:]))
+
+    def test_nonregular_descriptor_is_rejected_before_reading(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "index.json").write_text("{}", encoding="utf-8")
+            with mock.patch.object(os, "fstat", return_value=SimpleNamespace(st_mode=stat.S_IFDIR)):
+                with mock.patch.object(os, "fdopen") as reader:
+                    with self.assertRaisesRegex(OSError, "expected a regular file"):
+                        GALLERY["read_json"](root, Path("index.json"))
+                    reader.assert_not_called()
 
 
 class PreviewProvenanceTests(unittest.TestCase):
@@ -108,6 +146,33 @@ class PreviewProvenanceTests(unittest.TestCase):
             self.assertTrue(content.startswith("Existing content\n"))
             self.assertIn("Shader gallery preview check", content)
             self.assertIn("aurora: unexpected &lt;/pre&gt; &amp; more", content)
+
+    def test_summary_uses_escaped_bytes_and_existing_size_for_overflow(self):
+        with tempfile.TemporaryDirectory() as directory:
+            summary = Path(directory) / "step-summary.md"
+            existing = "Existing content\n".encode("utf-8")
+            summary.write_bytes(existing)
+            warning = "é<&" * 128
+            report = GALLERY["write_warning_summary"]
+            with mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(summary)}):
+                report([warning], failed=True, failure_detail="checker <detail>")
+                full_report = summary.read_bytes()
+                self.assertIn(html.escape(warning).encode("utf-8"), full_report)
+                for remaining in (len(full_report), len(full_report) - 1):
+                    with self.subTest(limit=remaining):
+                        summary.write_bytes(existing)
+                        with mock.patch.dict(report.__globals__, {"STEP_SUMMARY_LIMIT": remaining}):
+                            report([warning], failed=True, failure_detail="checker <detail>")
+                        result = summary.read_bytes()
+                        self.assertTrue(result.startswith(existing))
+                        self.assertLessEqual(len(result), remaining)
+                        if remaining == len(full_report):
+                            self.assertEqual(result, full_report)
+                        else:
+                            self.assertIn(b"Gallery build failed", result)
+                            self.assertIn(b"checker &lt;detail&gt;", result)
+                            self.assertIn(b"full gallery report exceeds", result)
+                            self.assertNotIn(html.escape(warning).encode("utf-8"), result)
 
 
 class MarkupTests(unittest.TestCase):
@@ -189,9 +254,10 @@ class BuildSummaryTests(unittest.TestCase):
         }), encoding="utf-8")
 
     def run_build(self, *, checker_artifact=None, run=None):
-        def assemble(command, *, check):
+        def assemble(command, *, check, **kwargs):
             if command[3] == "assemble":
                 Path(command[-1]).write_text("assembled Metal", encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0)
 
         outputs = ["revision"]
         if checker_artifact is None:
@@ -202,7 +268,7 @@ class BuildSummaryTests(unittest.TestCase):
             lookup = stack.enter_context(mock.patch.object(GALLERY["subprocess"], "check_output", side_effect=outputs))
             stack.enter_context(mock.patch.object(GALLERY["subprocess"], "run", side_effect=run or assemble))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
-            stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+            self.stderr = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
             GALLERY["build"](self.root, checker_artifact=checker_artifact)
         return [call.args[0] for call in lookup.call_args_list]
 
@@ -213,6 +279,43 @@ class BuildSummaryTests(unittest.TestCase):
         content = self.summary.read_text(encoding="utf-8")
         self.assertIn("unknown indexed shaders: unlisted", content)
         self.assertNotIn("Gallery build failed", content)
+
+    def test_rejected_preview_is_skipped_and_uses_a_placeholder(self):
+        previews = self.gallery / "previews"
+        previews.mkdir()
+        (previews / "aurora.webp").write_bytes(b"sample still")
+        open_file = os.open
+
+        def reject_preview(path, flags, *args, **kwargs):
+            if path == "aurora.webp":
+                self.assertTrue(flags & os.O_NOFOLLOW)
+                raise OSError(errno.ELOOP, "preview is a symlink", path)
+            return open_file(path, flags, *args, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=reject_preview):
+            self.run_build()
+
+        self.assertFalse((self.site / "previews/aurora.webp").exists())
+        self.assertIn("Preview pending", (self.site / "index.html").read_text(encoding="utf-8"))
+        self.assertIn("Skipping preview 'gallery/previews/aurora.webp'", self.stderr.getvalue())
+        self.assertIn("gallery/previews/aurora.webp", self.summary.read_text(encoding="utf-8"))
+
+    def test_rejected_index_preserves_previous_site(self):
+        previous_page = self.site / "index.html"
+        self.site.mkdir(parents=True)
+        previous_page.write_text("previous gallery", encoding="utf-8")
+        open_file = os.open
+
+        def reject_index(path, flags, *args, **kwargs):
+            if path == "index.json":
+                self.assertTrue(flags & os.O_NOFOLLOW)
+                raise OSError(errno.ELOOP, "index is a symlink", path)
+            return open_file(path, flags, *args, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=reject_index):
+            with self.assertRaisesRegex(ValueError, r"index\.json: .*index is a symlink"):
+                self.run_build()
+        self.assertEqual(previous_page.read_text(encoding="utf-8"), "previous gallery")
 
     def test_preview_warnings_preserve_all_sorted_keys_and_abbreviate_oversized_keys(self):
         ids = ["a" * 100, *(f"sample-{n:02d}" for n in range(30))]
@@ -250,7 +353,7 @@ class BuildSummaryTests(unittest.TestCase):
         }), encoding="utf-8")
         self.write_shader_metadata("waves")
 
-        def run(command, *, check):
+        def run(command, *, check, stderr=None, **kwargs):
             self.assertTrue(check)
             if command[3] == "verify-artifact":
                 staged = Path(command[-1])
@@ -263,6 +366,7 @@ class BuildSummaryTests(unittest.TestCase):
                 verified.append(staged)
             else:
                 self.assertEqual(command[3], "assemble")
+                self.assertEqual(stderr, subprocess.PIPE)
                 checker = Path(command[2])
                 self.assertEqual(verified, [checker])
                 shader_id = command[6]
@@ -273,6 +377,7 @@ class BuildSummaryTests(unittest.TestCase):
                 ])
                 output.write_text("assembled Metal", encoding="utf-8")
                 assembled.append(shader_id)
+            return subprocess.CompletedProcess(command, 0)
 
         for checker_artifact in (None, self.artifact):
             with self.subTest(checker_artifact=checker_artifact):
@@ -313,13 +418,24 @@ class BuildSummaryTests(unittest.TestCase):
                 self.assertIn("Gallery build failed", self.summary.read_text(encoding="utf-8"))
                 self.summary.unlink()
 
-    def test_assembly_failure_names_the_shader(self):
-        def reject(command, *, check):
+    def test_assembly_failure_keeps_full_stderr_and_summarizes_the_cause(self):
+        diagnostic = "holodeck-shader-check: Missing name/description for <aurora>\n"
+        stderr = diagnostic + "é" * 1100 + "\nend of checker output\n"
+
+        def reject(command, *, check, **kwargs):
             if command[3] == "assemble":
-                raise subprocess.CalledProcessError(1, command)
+                self.assertEqual(kwargs["stderr"], subprocess.PIPE)
+                raise subprocess.CalledProcessError(1, command, stderr=stderr)
 
         with self.assertRaisesRegex(ValueError, r"^Could not assemble shader 'aurora' \(exit status 1\)$"):
             self.run_build(run=reject)
+        self.assertTrue(self.stderr.getvalue().endswith(stderr))
+        summary = self.summary.read_text(encoding="utf-8")
+        self.assertIn("Gallery build failed", summary)
+        self.assertIn("Could not assemble shader &#x27;aurora&#x27; (exit status 1)", summary)
+        self.assertIn(html.escape(diagnostic.strip()), summary)
+        self.assertIn("Checker output truncated", summary)
+        self.assertNotIn("end of checker output", summary)
 
     def test_invalid_metadata_stops_before_assembly_and_keeps_the_previous_site(self):
         previous_page = self.site / "index.html"
@@ -330,8 +446,11 @@ class BuildSummaryTests(unittest.TestCase):
         cases = (
             ("{", "Expecting property name"),
             ("[]", "expected a JSON object"),
+            ('{"name": 42, "name": "Aurora"}', "duplicate key 'name'"),
             (json.dumps({**valid, "name": 42}), "name must be a string"),
+            (json.dumps({**valid, "name": "\ud800"}), "name must be valid UTF-8 text"),
             (json.dumps({**valid, "description": []}), "description must be a string"),
+            (json.dumps({**valid, "description": "\ud800"}), "description must be valid UTF-8 text"),
             (json.dumps({key: value for key, value in valid.items() if key != "colors"}), "missing field 'colors'"),
             (json.dumps({**valid, "colors": [[0, 0, 0], [1, 2, 1]]}), "colors must contain two RGB triplets"),
             (json.dumps({key: value for key, value in valid.items() if key != "shared"}), "missing field 'shared'"),
@@ -369,13 +488,15 @@ class BuildSummaryTests(unittest.TestCase):
             ):
                 with self.subTest(path=path):
                     original = path.read_text(encoding="utf-8")
-                    path.write_text(sentinel, encoding="utf-8")
-                    with self.assertRaisesRegex(ValueError, diagnostic):
-                        self.run_build()
-                    if path == self.index:
-                        self.assert_render_rejects_catalog(diagnostic)
-                    path.write_text(original, encoding="utf-8")
-                    self.summary.unlink()
+                    try:
+                        path.write_text(sentinel, encoding="utf-8")
+                        with self.assertRaisesRegex(ValueError, diagnostic):
+                            self.run_build()
+                        if path == self.index:
+                            self.assert_render_rejects_catalog(diagnostic)
+                    finally:
+                        path.write_text(original, encoding="utf-8")
+                        self.summary.unlink(missing_ok=True)
 
             for name in ("preview-times.json", "preview-provenance.json"):
                 (self.gallery / name).write_text(sentinel, encoding="utf-8")

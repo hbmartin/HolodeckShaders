@@ -19,7 +19,7 @@ python3 -I tools/shader_gallery.py build
 python3 -m http.server --bind 127.0.0.1 --directory dist/HolodeckShaders 8000
 ```
 
-Open [the local gallery](http://127.0.0.1:8000/). If backup cleanup warns after a successful build, you can delete the reported backup once you confirm the new site works.
+Open [the local gallery](http://127.0.0.1:8000/). The local server uses `/`. Check links and assets under `/HolodeckShaders/` when verifying the GitHub Pages deployment. If backup cleanup warns after a successful build, you can delete the reported backup once you confirm the new site works.
 
 Commit the reviewed WebP stills from `gallery/previews/` and the updated `gallery/preview-provenance.json` with the matching source changes. The render command records each selected still's assembled-source hash, WebP hash, and frame time. If the provenance file cannot be parsed as a JSON object with unique keys, render every indexed shader to rebuild it. Run `render` without `--shader` or list every indexed ID with repeated `--shader` flags. Refresh stills when a shader, one of its declared shared sources, or its timestamp changes. Remove its still, provenance record, and any timestamp override when a shader leaves the index. Raw renders and the generated site stay in ignored storage.
 

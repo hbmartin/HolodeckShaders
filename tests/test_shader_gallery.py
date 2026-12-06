@@ -1,4 +1,5 @@
 import contextlib
+import html
 import importlib
 import io
 import json
@@ -149,7 +150,7 @@ class CheckerIDParityTests(unittest.TestCase):
             with mock.patch.object(sys, "path", [str(artifact), *sys.path]):
                 try:
                     authoring = importlib.import_module(f"{package}.authoring")
-                    self.assertEqual(getattr(authoring.__loader__, "archive", None), str(artifact))
+                    self.assertEqual(getattr(authoring.__spec__.loader, "archive", None), str(artifact))
                     checker = authoring.Authoring(ROOT)
                     for shader_id in samples:
                         with self.subTest(shader_id=shader_id):
@@ -212,6 +213,33 @@ class BuildSummaryTests(unittest.TestCase):
         content = self.summary.read_text(encoding="utf-8")
         self.assertIn("unknown indexed shaders: unlisted", content)
         self.assertNotIn("Gallery build failed", content)
+
+    def test_preview_warnings_preserve_all_sorted_keys_and_abbreviate_oversized_keys(self):
+        ids = ["a" * 100, *(f"sample-{n:02d}" for n in range(30))]
+        timestamps = {key: 3 for key in ["z" * 10_000, *reversed(ids)]}
+        provenance = {key: {} for key in ["y" * 10_000, *reversed(ids[:-1])]}
+        (self.gallery / "preview-times.json").write_text(json.dumps(timestamps), encoding="utf-8")
+        (self.gallery / "preview-provenance.json").write_text(json.dumps(provenance), encoding="utf-8")
+        previews = self.gallery / "previews"
+        previews.mkdir()
+        (previews / f"{ids[-1]}.webp").touch()
+
+        report_warning = mock.Mock()
+        with mock.patch.dict(GALLERY["build"].__globals__, {"warn": report_warning}):
+            self.run_build()
+
+        warnings = [call.args[0] for call in report_warning.call_args_list]
+        preview_times_warning, orphans_warning = warnings
+        listed = ", ".join(ids)
+        self.assertTrue(preview_times_warning.startswith(f"preview-times.json: unknown indexed shaders: {listed}, "))
+        self.assertTrue(orphans_warning.startswith(
+            f"Remove preview files or provenance for unindexed shaders: {listed}, ",
+        ))
+        summary = self.summary.read_text(encoding="utf-8")
+        for warning in warnings:
+            self.assertIn("...", warning)
+            self.assertLess(len(warning), len(listed) + 220)
+            self.assertIn(html.escape(warning), summary)
 
     def test_build_verifies_and_uses_a_private_copy_of_either_checker(self):
         indexed = ["aurora", "waves"]
@@ -285,41 +313,78 @@ class BuildSummaryTests(unittest.TestCase):
                 self.assertIn("Gallery build failed", self.summary.read_text(encoding="utf-8"))
                 self.summary.unlink()
 
-    def test_assembly_failure_names_the_metadata_path(self):
+    def test_assembly_failure_names_the_shader(self):
         def reject(command, *, check):
             if command[3] == "assemble":
                 raise subprocess.CalledProcessError(1, command)
 
-        with self.assertRaisesRegex(
-            ValueError, r"Could not assemble shader 'aurora' \(metadata shaders/aurora/metadata\.json, exit status 1\)",
-        ):
+        with self.assertRaisesRegex(ValueError, r"^Could not assemble shader 'aurora' \(exit status 1\)$"):
             self.run_build(run=reject)
 
-    def test_bad_metadata_after_assembly_keeps_the_previous_site(self):
+    def test_invalid_metadata_stops_before_assembly_and_keeps_the_previous_site(self):
         previous_page = self.site / "index.html"
         self.site.mkdir(parents=True)
         previous_page.write_text("previous gallery", encoding="utf-8")
         metadata = self.root / "shaders/aurora/metadata.json"
         valid = json.loads(metadata.read_text(encoding="utf-8"))
-        samples = (
-            "{",
-            json.dumps({**valid, "name": 42}),
-            json.dumps({key: value for key, value in valid.items() if key != "colors"}),
-            json.dumps({key: value for key, value in valid.items() if key != "shared"}),
-            json.dumps({**valid, "shared": ["common", 42]}),
+        cases = (
+            ("{", "Expecting property name"),
+            ("[]", "expected a JSON object"),
+            (json.dumps({**valid, "name": 42}), "name must be a string"),
+            (json.dumps({**valid, "description": []}), "description must be a string"),
+            (json.dumps({key: value for key, value in valid.items() if key != "colors"}), "missing field 'colors'"),
+            (json.dumps({**valid, "colors": [[0, 0, 0], [1, 2, 1]]}), "colors must contain two RGB triplets"),
+            (json.dumps({key: value for key, value in valid.items() if key != "shared"}), "missing field 'shared'"),
+            (json.dumps({**valid, "shared": ["common", 42]}), "shared must be a list of strings"),
         )
-        for contents in samples:
+        for contents, detail in cases:
             with self.subTest(contents=contents):
-                metadata.write_text(json.dumps(valid), encoding="utf-8")
-
-                def change_after_assembly(command, *, check):
-                    if command[3] == "assemble":
-                        Path(command[-1]).write_text("assembled Metal", encoding="utf-8")
-                        metadata.write_text(contents, encoding="utf-8")
-
-                with self.assertRaisesRegex(ValueError, r"shaders/aurora/metadata\.json:"):
-                    self.run_build(run=change_after_assembly)
+                metadata.write_text(contents, encoding="utf-8")
+                run = mock.Mock()
+                with self.assertRaisesRegex(ValueError, rf"shaders/aurora/metadata\.json: {detail}"):
+                    self.run_build(run=run)
+                self.assertEqual([call.args[0][3] for call in run.call_args_list], ["verify-artifact"])
                 self.assertEqual(previous_page.read_text(encoding="utf-8"), "previous gallery")
+
+    def test_card_errors_are_not_reported_as_metadata_errors(self):
+        broken_card = mock.Mock(side_effect=TypeError("invalid card template"))
+        with mock.patch.dict(GALLERY["build"].__globals__, {"card": broken_card}):
+            with self.assertRaisesRegex(TypeError, "invalid card template"):
+                self.run_build()
+
+    def test_json_depth_errors_identify_the_input(self):
+        loads = json.loads
+        sentinel = '{"too_deep": true}'
+
+        def reject_deep_json(contents, **kwargs):
+            if contents == sentinel:
+                raise RecursionError("decoder depth exceeded")
+            return loads(contents, **kwargs)
+
+        with mock.patch.object(json, "loads", side_effect=reject_deep_json):
+            metadata = self.root / "shaders/aurora/metadata.json"
+            for path, diagnostic in (
+                (self.index, r"index\.json: JSON nesting is too deep"),
+                (metadata, r"shaders/aurora/metadata\.json: JSON nesting is too deep"),
+            ):
+                with self.subTest(path=path):
+                    original = path.read_text(encoding="utf-8")
+                    path.write_text(sentinel, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        self.run_build()
+                    if path == self.index:
+                        self.assert_render_rejects_catalog(diagnostic)
+                    path.write_text(original, encoding="utf-8")
+                    self.summary.unlink()
+
+            for name in ("preview-times.json", "preview-provenance.json"):
+                (self.gallery / name).write_text(sentinel, encoding="utf-8")
+            self.run_build()
+
+        summary = self.summary.read_text(encoding="utf-8")
+        self.assertIn("preview-times.json: JSON nesting is too deep. Skipping preview timestamp comparisons.", summary)
+        self.assertIn("Cannot read preview provenance: preview-provenance.json: JSON nesting is too deep", summary)
+        self.assertNotIn("Gallery build failed", summary)
 
     def test_invalid_catalog_fields_keep_the_previous_site(self):
         previous_page = self.site / "index.html"
@@ -411,6 +476,11 @@ class BuildSummaryTests(unittest.TestCase):
         self.assertLess(len(str(caught.exception)), 200)
 
     def test_duplicate_key_diagnostic_is_bounded(self):
+        valid_id = "x" * 100
+        self.index.write_text(f'{{"{valid_id}": 0, "{valid_id}": 1}}', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, f"duplicate key '{valid_id}'"):
+            self.run_build()
+
         key = "x" * 10_000
         self.index.write_text(f'{{"{key}": 0, "{key}": 1}}', encoding="utf-8")
         with self.assertRaisesRegex(ValueError, r"index\.json: duplicate key .*\.{3}") as caught:

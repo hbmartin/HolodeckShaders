@@ -3,7 +3,7 @@
 import argparse
 from array import array
 import codecs
-from contextlib import contextmanager, ExitStack, nullcontext
+from contextlib import contextmanager, ExitStack, nullcontext, suppress
 import fcntl
 import hashlib
 import html
@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import reprlib
+from secrets import token_hex
 import selectors
 import shutil
 import signal
@@ -31,8 +32,8 @@ STEP_SUMMARY_LIMIT = 1024 * 1024
 CHECKER_SUMMARY_LIMIT = 2 * 1024
 CHECKER_SUMMARY_HEAD = 512
 CHECKER_TIMEOUT = 30
-PROVENANCE_FILENAME = "preview-provenance.json"
 PREVIEW_DIRECTORY = Path("gallery/previews")
+PROVENANCE_PATH = PREVIEW_DIRECTORY.parent / "preview-provenance.json"
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DUPLICATE_TIMESTAMP = object()
 SHADER_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -66,6 +67,29 @@ def open_regular_input(directory, name):
             yield source
     finally:
         os.close(descriptor)
+
+
+@contextmanager
+def file_io(path):
+    try:
+        yield
+    except OSError as error:
+        if error.errno is None:
+            raise OSError(f"{path}: {error}") from error
+        raise OSError(error.errno, error.strerror or str(error), str(path)) from error
+
+
+@contextmanager
+def close_output(target, path):
+    try:
+        yield
+    except BaseException:
+        with suppress(OSError):
+            target.close()
+        raise
+    else:
+        with file_io(path):
+            target.close()
 
 
 def read_json(root, path, *, object_pairs_hook=None, parse_int=int, parent_fd=None):
@@ -144,7 +168,7 @@ def read_preview_times(root, indexed, *, warn=None):
 
 def read_provenance(root, *, parent_fd=None):
     try:
-        return read_preview_config(root, Path("gallery") / PROVENANCE_FILENAME, parent_fd=parent_fd)
+        return read_preview_config(root, PROVENANCE_PATH, parent_fd=parent_fd)
     except FileNotFoundError:
         return {}
 
@@ -180,10 +204,9 @@ def open_render_previews(gallery):
 
 
 def read_render_provenance(root, gallery, *, full_render):
-    path = Path("gallery") / PROVENANCE_FILENAME
     try:
-        if output_is_link(gallery, path):
-            raise ValueError(f"{path}: provenance is a symlink")
+        if output_is_link(gallery, PROVENANCE_PATH):
+            raise ValueError(f"{PROVENANCE_PATH}: provenance is a symlink")
         return read_provenance(root, parent_fd=gallery)
     except ValueError as error:
         if not full_render:
@@ -195,9 +218,31 @@ def read_render_provenance(root, gallery, *, full_render):
         return {}
 
 
-def replace_render_output(staged, directory, path):
+def remove_staged_provenance(gallery, name):
     try:
-        os.replace(staged, path.name, dst_dir_fd=directory)
+        os.unlink(name, dir_fd=gallery)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        warn(f"Could not remove temporary provenance file {PROVENANCE_PATH.with_name(name)}: {error}")
+
+
+def reserve_render_provenance(gallery, cleanup):
+    name = f".{PROVENANCE_PATH.name}.{token_hex(8)}.tmp"
+
+    def open_relative(path, flags):
+        descriptor = os.open(path, flags | os.O_NOFOLLOW, 0o666, dir_fd=gallery)
+        cleanup.callback(remove_staged_provenance, gallery, name)
+        return descriptor
+
+    with file_io(PROVENANCE_PATH):
+        target = open(name, "x", encoding="utf-8", opener=open_relative)
+    return name, target
+
+
+def replace_render_output(staged, directory, path, *, source_directory=None):
+    try:
+        os.replace(staged, path.name, src_dir_fd=source_directory, dst_dir_fd=directory)
     except OSError as error:
         raise OSError(f"{path}: {error}") from error
 
@@ -255,7 +300,11 @@ def render(root, index, args):
         check_render_device(scratch_device, gallery, PREVIEW_DIRECTORY.parent)
         if previews is not None:
             check_render_device(scratch_device, previews, PREVIEW_DIRECTORY)
-        staged_manifest = stage_render(root, shader_ids, preview_times, provenance, scratch)
+        staged_manifest, target = reserve_render_provenance(gallery, outputs)
+        with close_output(target, PROVENANCE_PATH):
+            stage_render(root, shader_ids, preview_times, provenance, scratch)
+            with file_io(PROVENANCE_PATH):
+                target.write(json.dumps(provenance, indent=2, sort_keys=True) + "\n")
 
         if previews is None:
             try:
@@ -269,7 +318,7 @@ def render(root, index, args):
         changed = [path for path in preview_paths if preview_needs_update(previews, path, scratch / path.name)]
         for path in changed:
             replace_render_output(scratch / path.name, previews, path)
-        replace_render_output(staged_manifest, gallery, PREVIEW_DIRECTORY.parent / PROVENANCE_FILENAME)
+        replace_render_output(staged_manifest, gallery, PROVENANCE_PATH, source_directory=gallery)
 
     print(f"Rendered {len(shader_ids)} gallery stills in {root / PREVIEW_DIRECTORY}")
 
@@ -321,12 +370,6 @@ def stage_render(root, shader_ids, preview_times, provenance, scratch):
             "timeSeconds": time,
             "previewSha256": file_hash(preview),
         }
-
-    staged_manifest = scratch / PROVENANCE_FILENAME
-    staged_manifest.write_text(
-        json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8",
-    )
-    return staged_manifest
 
 
 def require_utf8(value, field):
@@ -778,14 +821,6 @@ def copy_previews(root, indexed, destination, report_warning):
     return copied, orphans
 
 
-@contextmanager
-def asset_io(path):
-    try:
-        yield
-    except OSError as error:
-        raise OSError(error.errno, error.strerror or str(error), str(path)) from error
-
-
 def copy_gallery_assets(root, destination):
     gallery = Path("gallery")
     with open_input_directory(root, gallery) as directory:
@@ -793,21 +828,18 @@ def copy_gallery_assets(root, destination):
             source_path = gallery / name
             target_path = destination / name
             with ExitStack() as files:
-                with asset_io(source_path):
+                with file_io(source_path):
                     source = files.enter_context(open_regular_input(directory, name))
-                with asset_io(target_path):
+                with file_io(target_path):
                     target = target_path.open("wb")
-                try:
+                with close_output(target, target_path):
                     while True:
-                        with asset_io(source_path):
+                        with file_io(source_path):
                             chunk = source.read(64 * 1024)
                         if not chunk:
                             break
-                        with asset_io(target_path):
+                        with file_io(target_path):
                             target.write(chunk)
-                finally:
-                    with asset_io(target_path):
-                        target.close()
 
 
 def build_site(root, index, build_warning, checker_artifact):

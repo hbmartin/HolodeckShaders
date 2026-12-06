@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import reprlib
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -31,7 +32,7 @@ def unique_object(pairs):
     values = {}
     for key, value in pairs:
         if key in values:
-            raise ValueError(f"duplicate key {key!r}")
+            raise ValueError(f"duplicate key {reprlib.repr(key)}")
         values[key] = value
     return values
 
@@ -300,8 +301,12 @@ def uncommitted_inputs(root, metadata_by_id):
     paths = ["index.json", "shader_checker.lock.json"]
     shared = set()
     for shader_id, metadata in metadata_by_id.items():
-        paths.extend((f"shaders/{shader_id}/body.metal", f"shaders/{shader_id}/metadata.json"))
-        shared.update(metadata["shared"])
+        metadata_path = f"shaders/{shader_id}/metadata.json"
+        paths.extend((f"shaders/{shader_id}/body.metal", metadata_path))
+        parts = metadata.get("shared")
+        if not isinstance(parts, list) or not all(isinstance(part, str) for part in parts):
+            raise ValueError(f"{metadata_path}: shared must be a list of strings")
+        shared.update(parts)
     paths.extend(f"shared/{part}.metal" for part in sorted(shared))
     return subprocess.check_output(
         ["git", "-C", str(root), "--literal-pathspecs", "status", "--porcelain=v1",
@@ -419,7 +424,7 @@ def build(root, *, checker_artifact=None):
         write_warning_summary(warnings, failed=failed)
 
 
-def replace_site(site, destination):
+def replace_site(site, destination, report_warning):
     if not destination.exists():
         site.replace(destination)
         return
@@ -443,7 +448,19 @@ def replace_site(site, destination):
             ) from restore_error
         raise
 
-    shutil.rmtree(backup)
+    try:
+        shutil.rmtree(backup)
+    except OSError as error:
+        report_warning(f"Could not remove previous gallery backup at {backup}: {error}")
+
+
+def process_status(returncode):
+    if returncode >= 0:
+        return f"exit status {returncode}"
+    try:
+        return f"terminated by {signal.Signals(-returncode).name}"
+    except ValueError:
+        return f"terminated by signal {-returncode}"
 
 
 def build_site(root, index, build_warning, checker_artifact):
@@ -488,7 +505,8 @@ def build_site(root, index, build_warning, checker_artifact):
             subprocess.run([*bootstrap, "verify-artifact", "--artifact", str(checker)], check=True)
         except subprocess.CalledProcessError as error:
             raise ValueError(
-                f"Could not verify checker from {checker_origin}: {checker_artifact} (exit status {error.returncode})"
+                f"Could not verify checker from {checker_origin}: {checker_artifact}"
+                f" ({process_status(error.returncode)})"
             ) from error
 
         site = scratch / "site"
@@ -501,11 +519,18 @@ def build_site(root, index, build_warning, checker_artifact):
 
         for shader_id in indexed:
             assembled = sources / f"{shader_id}.metal"
-            subprocess.run(
-                [sys.executable, "-I", str(checker), "assemble", str(root), "shader", shader_id,
-                 "--output", str(assembled)],
-                check=True,
-            )
+            metadata_path = Path("shaders") / shader_id / "metadata.json"
+            try:
+                subprocess.run(
+                    [sys.executable, "-I", str(checker), "assemble", str(root), "shader", shader_id,
+                     "--output", str(assembled)],
+                    check=True,
+                )
+            except subprocess.CalledProcessError as error:
+                raise ValueError(
+                    f"Could not assemble shader {shader_id!r} (metadata {metadata_path},"
+                    f" {process_status(error.returncode)})"
+                ) from error
             preview = preview_files.get(shader_id)
             if preview is not None:
                 published_preview = previews / preview.name
@@ -514,9 +539,12 @@ def build_site(root, index, build_warning, checker_artifact):
                 issue = preview_issue(assembled, published_preview, provenance.get(shader_id), time)
                 if issue:
                     build_warning(f"{shader_id}: {issue}. Rerender the still.")
-            metadata = read_json(root / "shaders" / shader_id / "metadata.json")
+            try:
+                metadata = read_json(root / metadata_path)
+                cards.append(card(metadata, shader_id, preview is not None, revision))
+            except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError) as error:
+                raise ValueError(f"{metadata_path}: {error}") from error
             metadata_by_id[shader_id] = metadata
-            cards.append(card(metadata, shader_id, preview is not None, revision))
 
         if uncommitted_inputs(root, metadata_by_id):
             build_warning(f"Local shader inputs have uncommitted changes. Shader body links reference {revision}.")
@@ -524,7 +552,7 @@ def build_site(root, index, build_warning, checker_artifact):
         (site / "index.html").write_text(page(index, cards), encoding="utf-8")
         for asset in ("style.css", "gallery.js"):
             shutil.copyfile(gallery / asset, site / asset)
-        replace_site(site, destination)
+        replace_site(site, destination, build_warning)
 
     print(f"Built {len(cards)} shader cards in {destination}")
 

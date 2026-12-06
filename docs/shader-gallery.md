@@ -25,6 +25,8 @@ The build warns when a still has missing or mismatched provenance and keeps it v
 
 Both commands require unique JSON keys in `index.json`, a nonempty shader list, a default shader from that list, and valid, unique collection IDs. If a shader ID repeats in the catalog list or within a collection, `build` warns and keeps the first occurrence in order. `render` rejects the repeat before native preflight, and full library validation also rejects it.
 
+Pages uses the gallery builder’s catalog checks. The separate library validation workflow also requires a nonempty collection description and caps collection names at 200 characters, collections at 100, indexed shaders at 500, and members per collection at 500.
+
 ## Publish
 
 Set **Settings → Pages → Source** to **GitHub Actions** for the first deployment. The **Publish shader gallery** workflow builds and deploys the site on each push to `main`. Preview warnings appear in the Pages run summary. On pull requests the Python 3.15 job runs the gallery check when checker preparation succeeds and the run has not been canceled. Its job summary includes preview warnings even if a validation step after checker preparation failed. Preview warnings are advisory. A gallery build error fails the Python 3.15 validation check on pull requests and stops the Pages deployment on `main`. If the build fails, its summary reports that the check was incomplete and lists any warnings collected before the failure. Check the deployment link in the workflow run and confirm a collection filter and a Metal download work on the public site.

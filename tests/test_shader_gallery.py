@@ -346,18 +346,33 @@ class BuildSummaryTests(unittest.TestCase):
                 self.assertIn("Gallery build failed", self.summary.read_text(encoding="utf-8"))
                 self.summary.unlink()
 
-    def test_static_asset_read_failure_names_the_source(self):
+    def test_nonregular_static_asset_error_names_the_source_without_an_errno(self):
+        self.site.mkdir(parents=True)
+        asset = self.gallery / "style.css"
+        asset.unlink()
+        asset.mkdir()
+
+        with self.assertRaisesRegex(OSError, r"^gallery/style\.css: .*expected a regular file") as caught:
+            GALLERY["copy_gallery_assets"](self.root, self.site)
+        self.assertNotIn("[Errno None]", str(caught.exception))
+
+    def test_static_asset_read_failure_survives_a_destination_close_failure(self):
         self.site.mkdir(parents=True)
         source = mock.Mock()
         source.read.side_effect = OSError(errno.EIO, "read failed")
+        target = mock.Mock()
+        target.close.side_effect = OSError(errno.ENOSPC, "close failed")
         copy_assets = GALLERY["copy_gallery_assets"]
-        with mock.patch.dict(copy_assets.__globals__, {"open_regular_input": mock.Mock(
-            return_value=contextlib.nullcontext(source),
-        )}):
+        reader = mock.Mock(return_value=contextlib.nullcontext(source))
+        with mock.patch.dict(copy_assets.__globals__, {"open_regular_input": reader}), mock.patch.object(
+            Path, "open", return_value=target,
+        ):
             with self.assertRaises(OSError) as caught:
                 copy_assets(self.root, self.site)
         self.assertEqual(caught.exception.filename, "gallery/style.css")
         self.assertEqual(caught.exception.errno, errno.EIO)
+        self.assertIn("read failed", str(caught.exception))
+        target.close.assert_called_once_with()
 
     def test_static_asset_write_or_flush_failure_names_the_destination(self):
         self.site.mkdir(parents=True)
@@ -913,6 +928,7 @@ class RenderRecoveryTests(unittest.TestCase):
     def assert_provenance_rebuilt(self):
         manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
         self.assertEqual(set(manifest), set(self.index["shaders"]))
+        self.assertFalse(list(self.manifest.parent.glob(f".{self.manifest.name}.*.tmp")))
         for shader_id, record in manifest.items():
             preview = self.preview.with_name(f"{shader_id}.webp")
             self.assertEqual(preview.read_bytes(), b"encoded still")
@@ -942,11 +958,14 @@ class RenderRecoveryTests(unittest.TestCase):
         original_replace = os.replace
         replaced = set()
 
-        def replace(source, name, *, dst_dir_fd):
+        def replace(source, name, *, src_dir_fd, dst_dir_fd):
             if name in destination_dirs:
                 self.assertEqual(os.fstat(dst_dir_fd).st_ino, destination_dirs[name])
                 replaced.add(name)
-            return original_replace(source, name, dst_dir_fd=dst_dir_fd)
+            if name == self.manifest.name:
+                self.assertEqual(src_dir_fd, dst_dir_fd)
+                self.assertEqual(Path(source), Path(Path(source).name))
+            return original_replace(source, name, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
         with self.simulate_link_outputs(self.preview, self.manifest):
             with mock.patch.object(os, "replace", side_effect=replace):
@@ -962,6 +981,60 @@ class RenderRecoveryTests(unittest.TestCase):
 
         self.native.assert_not_called()
         self.assertEqual(self.preview.read_bytes(), b"old still")
+
+    def test_provenance_reservation_failure_stops_render_before_native_work(self):
+        original_provenance = self.manifest.read_bytes()
+        gallery_inode = self.manifest.parent.stat().st_ino
+        original_open = os.open
+
+        def open_entry(path, flags, *args, **kwargs):
+            if str(path).startswith(f".{self.manifest.name}."):
+                self.assertTrue(flags & os.O_CREAT)
+                self.assertTrue(flags & os.O_EXCL)
+                self.assertTrue(flags & os.O_NOFOLLOW)
+                self.assertEqual(os.fstat(kwargs["dir_fd"]).st_ino, gallery_inode)
+                raise PermissionError(errno.EACCES, "read-only gallery", path)
+            return original_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=open_entry):
+            with self.assertRaises(PermissionError) as caught:
+                self.run_render()
+
+        self.assertEqual(caught.exception.filename, "gallery/preview-provenance.json")
+        self.native.assert_not_called()
+        self.assertEqual(self.preview.read_bytes(), b"old still")
+        self.assertEqual(self.manifest.read_bytes(), original_provenance)
+
+    def test_provenance_write_or_close_failure_preserves_installed_stills(self):
+        original_entries = set(self.manifest.parent.iterdir())
+        original_provenance = self.manifest.read_bytes()
+
+        def open_provenance(*args, **kwargs):
+            stream = open(*args, **kwargs)
+            target = mock.Mock(wraps=stream)
+
+            def fail_close():
+                stream.close()
+                raise OSError(errno.ENOSPC, "disk full")
+
+            if operation == "write":
+                target.write.side_effect = OSError(errno.ENOSPC, "disk full")
+            else:
+                target.close.side_effect = fail_close
+            return target
+
+        for operation in ("write", "close"):
+            with self.subTest(operation=operation):
+                with mock.patch.dict(self.render.__globals__, {"open": open_provenance}):
+                    with self.assertRaises(OSError) as caught:
+                        self.run_render()
+
+                self.assertEqual(caught.exception.filename, "gallery/preview-provenance.json")
+                self.assertEqual(caught.exception.errno, errno.ENOSPC)
+                self.assertEqual(self.preview.read_bytes(), b"old still")
+                self.assertFalse(self.preview.with_name("waves.webp").exists())
+                self.assertEqual(self.manifest.read_bytes(), original_provenance)
+                self.assertEqual(set(self.manifest.parent.iterdir()), original_entries)
 
     def test_render_rejects_a_linked_preview_directory_before_native_work(self):
         original_open = os.open
@@ -1024,6 +1097,7 @@ class RenderRecoveryTests(unittest.TestCase):
     def test_failed_staging_leaves_a_missing_preview_directory_absent(self):
         self.preview.unlink()
         self.preview.parent.rmdir()
+        original_entries = set(self.manifest.parent.iterdir())
         original_provenance = self.manifest.read_bytes()
 
         with self.assertRaisesRegex(ValueError, "aurora: native renderer did not produce source.metal"):
@@ -1031,15 +1105,15 @@ class RenderRecoveryTests(unittest.TestCase):
 
         self.assertFalse(self.preview.parent.exists())
         self.assertEqual(self.manifest.read_bytes(), original_provenance)
+        self.assertEqual(set(self.manifest.parent.iterdir()), original_entries)
 
     def test_missing_staged_preview_is_reported_before_replacing_any_still(self):
         original_provenance = self.manifest.read_bytes()
         stage_render = GALLERY["stage_render"]
 
-        def stage_without_one_preview(*args):
-            manifest = stage_render(*args)
-            manifest.with_name("waves.webp").unlink()
-            return manifest
+        def stage_without_one_preview(root, shader_ids, preview_times, provenance, scratch):
+            stage_render(root, shader_ids, preview_times, provenance, scratch)
+            (scratch / "waves.webp").unlink()
 
         with mock.patch.dict(self.render.__globals__, {"stage_render": stage_without_one_preview}):
             with self.assertRaisesRegex(OSError, r"Could not read staged preview .*\.cache/gallery/.*/waves\.webp"):

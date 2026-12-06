@@ -323,6 +323,9 @@ class BuildSummaryTests(unittest.TestCase):
         self.site.mkdir(parents=True)
         previous_page = self.site / "index.html"
         previous_page.write_text("previous gallery", encoding="utf-8")
+        previous_assets = {"style.css": b"previous CSS", "gallery.js": b"previous JS"}
+        for name, contents in previous_assets.items():
+            (self.site / name).write_bytes(contents)
         open_file = os.open
 
         for asset in ("style.css", "gallery.js"):
@@ -338,8 +341,43 @@ class BuildSummaryTests(unittest.TestCase):
                     with self.assertRaisesRegex(OSError, f"gallery/{asset}"):
                         self.run_build()
                 self.assertEqual(previous_page.read_text(encoding="utf-8"), "previous gallery")
-                self.assertFalse((self.site / asset).exists())
+                for name, contents in previous_assets.items():
+                    self.assertEqual((self.site / name).read_bytes(), contents)
                 self.assertIn("Gallery build failed", self.summary.read_text(encoding="utf-8"))
+                self.summary.unlink()
+
+    def test_static_asset_read_failure_names_the_source(self):
+        self.site.mkdir(parents=True)
+        source = mock.Mock()
+        source.read.side_effect = OSError(errno.EIO, "read failed")
+        copy_assets = GALLERY["copy_gallery_assets"]
+        with mock.patch.dict(copy_assets.__globals__, {"open_regular_input": mock.Mock(
+            return_value=contextlib.nullcontext(source),
+        )}):
+            with self.assertRaises(OSError) as caught:
+                copy_assets(self.root, self.site)
+        self.assertEqual(caught.exception.filename, "gallery/style.css")
+        self.assertEqual(caught.exception.errno, errno.EIO)
+
+    def test_static_asset_write_or_flush_failure_names_the_destination(self):
+        self.site.mkdir(parents=True)
+        target_path = self.site / "style.css"
+        original_open = Path.open
+
+        def open_path(path, *args, **kwargs):
+            if path == target_path:
+                return target
+            return original_open(path, *args, **kwargs)
+
+        for operation in ("write", "close"):
+            with self.subTest(operation=operation):
+                target = mock.Mock()
+                getattr(target, operation).side_effect = OSError(errno.ENOSPC, "disk full")
+                with mock.patch.object(Path, "open", open_path):
+                    with self.assertRaises(OSError) as caught:
+                        GALLERY["copy_gallery_assets"](self.root, self.site)
+                self.assertEqual(caught.exception.filename, str(target_path))
+                self.assertEqual(caught.exception.errno, errno.ENOSPC)
 
     def test_rejected_index_preserves_previous_site(self):
         previous_page = self.site / "index.html"
@@ -455,11 +493,12 @@ class BuildSummaryTests(unittest.TestCase):
                 self.assertIn("Gallery build failed", self.summary.read_text(encoding="utf-8"))
                 self.summary.unlink()
 
-    def test_assembly_streams_stderr_and_summarizes_the_final_error(self):
+    def test_assembly_streams_stderr_and_summarizes_the_start_and_end(self):
         marker = self.root / "received-progress"
         diagnostic = "holodeck-shader-check: Missing name/description for <aurora>\n"
-        progress = "starting assembly"
-        remainder = "\n" + "é" * 1100 + "\n" + diagnostic
+        progress = "starting assembly!"
+        omitted = "intermediate checker output"
+        remainder = "\n" + "é" * 600 + omitted + "é" * 1024 + "\n" + diagnostic
         script = """
 import os
 from pathlib import Path
@@ -494,9 +533,53 @@ sys.exit(1)
         self.assertIn("Gallery build failed", summary)
         self.assertIn("Could not assemble shader &#x27;aurora&#x27; (exit status 1)", summary)
         self.assertIn(html.escape(diagnostic.strip()), summary)
-        self.assertIn("Start of checker output truncated", summary)
-        self.assertNotIn(progress, summary)
+        self.assertIn(progress, summary)
+        self.assertIn("Middle of checker output omitted", summary)
+        self.assertNotIn(omitted, summary)
         self.assertLess(len(summary.encode("utf-8")), GALLERY["CHECKER_SUMMARY_LIMIT"] + 600)
+
+    def test_assembly_deadline_with_stderr_open_or_closed(self):
+        run_assembly = GALLERY["run_assembly"]
+        limit = GALLERY["CHECKER_TIMEOUT"]
+        self.assertEqual(limit, 30)
+        for close_stderr in (False, True):
+            with self.subTest(close_stderr=close_stderr):
+                reader, writer = os.pipe()
+                with os.fdopen(reader, "rb") as stderr, os.fdopen(writer, "wb", buffering=0) as child_stderr:
+                    child_stderr.write(b"checker progress\n")
+                    if close_stderr:
+                        child_stderr.close()
+                    checker = mock.Mock(stderr=stderr)
+                    checker.poll.return_value = None
+                    checker.wait.side_effect = [subprocess.TimeoutExpired("checker", limit), -signal.SIGKILL]
+                    clock = SimpleNamespace(now=0)
+
+                    def select(*, timeout):
+                        self.assertLessEqual(selector.select.call_count, 2)
+                        if selector.select.call_count == 1 or close_stderr:
+                            clock.now += 1
+                            return [object()]
+                        clock.now = limit
+                        return []
+
+                    selector = mock.Mock()
+                    selector.select.side_effect = select
+                    selectors = SimpleNamespace(EVENT_READ=1, DefaultSelector=lambda: contextlib.nullcontext(selector))
+                    hooks = {"monotonic": lambda: clock.now, "selectors": selectors}
+                    with mock.patch.dict(run_assembly.__globals__, hooks), mock.patch.object(subprocess, "Popen") as popen:
+                        popen.return_value.__enter__.return_value = checker
+                        with self.assertRaisesRegex(GALLERY["AssemblyError"], "aurora.*timed out after 30 seconds"):
+                            self.run_build(assembly=run_assembly)
+                        popen.assert_called_once_with(mock.ANY, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+                    timeout = limit - 2 if close_stderr else 0
+                    checker.wait.assert_has_calls([mock.call(timeout=timeout), mock.call()])
+                    checker.kill.assert_called_once_with()
+                    summary = self.summary.read_text(encoding="utf-8")
+                    self.assertIn("Gallery build failed", summary)
+                    self.assertIn("timed out after 30 seconds", summary)
+                    self.assertIn("checker progress", summary)
+                    self.summary.unlink()
 
     def test_assembly_drains_queued_stderr_without_waiting_for_an_inherited_writer(self):
         reader, writer = os.pipe()
@@ -513,7 +596,7 @@ sys.exit(1)
                         GALLERY["run_assembly"](["checker"], "aurora")
                 self.assertFalse(inherited.closed)
                 self.assertEqual(log.getvalue(), "final error\n")
-                self.assertIn("final error", caught.exception.summary)
+                self.assertEqual(caught.exception.summary, "Could not assemble shader 'aurora' (exit status 1)\nfinal error")
                 checker.kill.assert_not_called()
             finally:
                 watchdog.cancel()
@@ -789,8 +872,10 @@ class RenderRecoveryTests(unittest.TestCase):
         self.index = {"shaders": ["aurora", "waves"]}
         self.render = GALLERY["render"]
 
-    def run_render(self, selected=None, *, omit_source=False):
+    def run_render(self, selected=None, *, omit_source=False, during_native=None):
         def fake_run(command, *, check):
+            if during_native is not None:
+                during_native()
             if command[1:3] == ["library", "render"]:
                 output = Path(command[command.index("--output-dir") + 1])
                 output.mkdir()
@@ -895,13 +980,73 @@ class RenderRecoveryTests(unittest.TestCase):
 
         self.native.assert_not_called()
 
+    def test_invalid_second_preview_stops_render_before_native_work(self):
+        original_provenance = self.manifest.read_bytes()
+        self.preview.with_name("waves.webp").mkdir()
+
+        with self.assertRaisesRegex(OSError, r"gallery/previews/waves\.webp: expected a regular file or symlink"):
+            self.run_render()
+
+        self.native.assert_not_called()
+        self.assertEqual(self.preview.read_bytes(), b"old still")
+        self.assertEqual(self.manifest.read_bytes(), original_provenance)
+
+    def test_render_rejects_a_filesystem_mismatch_before_native_work(self):
+        original_provenance = self.manifest.read_bytes()
+        original_fstat = os.fstat
+
+        for relative_path in ("gallery", "gallery/previews"):
+            with self.subTest(relative_path=relative_path):
+                destination_stat = (self.root / relative_path).stat()
+
+                def fstat(descriptor):
+                    info = original_fstat(descriptor)
+                    if (info.st_dev, info.st_ino) == (destination_stat.st_dev, destination_stat.st_ino):
+                        return SimpleNamespace(st_dev=info.st_dev + 1)
+                    return info
+
+                with mock.patch.object(os, "fstat", side_effect=fstat):
+                    with self.assertRaisesRegex(OSError, rf"\.cache/gallery.*different filesystem from {relative_path}/"):
+                        self.run_render()
+
+                self.native.assert_not_called()
+                self.assertEqual(self.preview.read_bytes(), b"old still")
+                self.assertEqual(self.manifest.read_bytes(), original_provenance)
+
     def test_render_creates_a_missing_preview_directory_after_staging(self):
         self.preview.unlink()
         self.preview.parent.rmdir()
 
-        self.run_render()
+        self.run_render(during_native=lambda: self.assertFalse(self.preview.parent.exists()))
 
         self.assert_provenance_rebuilt()
+
+    def test_failed_staging_leaves_a_missing_preview_directory_absent(self):
+        self.preview.unlink()
+        self.preview.parent.rmdir()
+        original_provenance = self.manifest.read_bytes()
+
+        with self.assertRaisesRegex(ValueError, "aurora: native renderer did not produce source.metal"):
+            self.run_render(omit_source=True)
+
+        self.assertFalse(self.preview.parent.exists())
+        self.assertEqual(self.manifest.read_bytes(), original_provenance)
+
+    def test_missing_staged_preview_is_reported_before_replacing_any_still(self):
+        original_provenance = self.manifest.read_bytes()
+        stage_render = GALLERY["stage_render"]
+
+        def stage_without_one_preview(*args):
+            manifest = stage_render(*args)
+            manifest.with_name("waves.webp").unlink()
+            return manifest
+
+        with mock.patch.dict(self.render.__globals__, {"stage_render": stage_without_one_preview}):
+            with self.assertRaisesRegex(OSError, r"Could not read staged preview .*\.cache/gallery/.*/waves\.webp"):
+                self.run_render()
+
+        self.assertEqual(self.preview.read_bytes(), b"old still")
+        self.assertEqual(self.manifest.read_bytes(), original_provenance)
 
     def test_missing_source_leaves_existing_outputs_intact(self):
         with self.assertRaisesRegex(ValueError, "aurora: native renderer did not produce source.metal"):

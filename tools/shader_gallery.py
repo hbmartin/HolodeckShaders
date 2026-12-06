@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+from time import monotonic
 
 
 REPOSITORY = "https://github.com/hbmartin/HolodeckShaders"
@@ -28,6 +29,8 @@ DEFAULT_TIME = 3
 MAX_METAL_TIME = 3.4028234663852886e38
 STEP_SUMMARY_LIMIT = 1024 * 1024
 CHECKER_SUMMARY_LIMIT = 2 * 1024
+CHECKER_SUMMARY_HEAD = 512
+CHECKER_TIMEOUT = 30
 PROVENANCE_FILENAME = "preview-provenance.json"
 PREVIEW_DIRECTORY = Path("gallery/previews")
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -199,18 +202,30 @@ def replace_render_output(staged, directory, path):
         raise OSError(f"{path}: {error}") from error
 
 
-def update_preview(previews, staged):
-    path = PREVIEW_DIRECTORY / staged.name
-    if not output_is_link(previews, path):
-        try:
-            with open_regular_input(previews, path.name) as source:
-                if source.read() == staged.read_bytes():
-                    return
-        except FileNotFoundError:
-            pass
-        except OSError as error:
-            raise OSError(f"{path}: {error}") from error
-    replace_render_output(staged, previews, path)
+def preview_needs_update(previews, path, staged):
+    try:
+        contents = staged.read_bytes()
+    except OSError as error:
+        raise OSError(f"Could not read staged preview {staged}: {error}") from error
+    if output_is_link(previews, path):
+        return True
+    try:
+        with ExitStack() as existing:
+            try:
+                source = existing.enter_context(open_regular_input(previews, path.name))
+            except FileNotFoundError:
+                return True
+            return source.read() != contents
+    except OSError as error:
+        raise OSError(f"{path}: {error}") from error
+
+
+def check_render_device(scratch_device, directory, path):
+    if os.fstat(directory).st_dev != scratch_device:
+        raise OSError(
+            f".cache/gallery is on a different filesystem from {path}/. "
+            "Place .cache/gallery, gallery/, and gallery/previews/ on the same filesystem."
+        )
 
 
 def render(root, index, args):
@@ -221,6 +236,7 @@ def render(root, index, args):
     if unknown:
         raise ValueError(f"Unknown indexed shader: {', '.join(sorted(unknown))}")
     shader_ids = [shader_id for shader_id in indexed if shader_id in requested]
+    preview_paths = [PREVIEW_DIRECTORY / f"{shader_id}.webp" for shader_id in shader_ids]
 
     with ExitStack() as outputs:
         gallery = outputs.enter_context(open_input_directory(root, PREVIEW_DIRECTORY.parent))
@@ -228,10 +244,17 @@ def render(root, index, args):
             previews = outputs.enter_context(open_render_previews(gallery))
         except FileNotFoundError:
             previews = None
+        if previews is not None:
+            for path in preview_paths:
+                output_is_link(previews, path)
         provenance = read_render_provenance(root, gallery, full_render=len(shader_ids) == len(indexed))
         cache = root / ".cache/gallery"
         cache.mkdir(parents=True, exist_ok=True)
         scratch = Path(outputs.enter_context(tempfile.TemporaryDirectory(dir=cache)))
+        scratch_device = scratch.stat().st_dev
+        check_render_device(scratch_device, gallery, PREVIEW_DIRECTORY.parent)
+        if previews is not None:
+            check_render_device(scratch_device, previews, PREVIEW_DIRECTORY)
         staged_manifest = stage_render(root, shader_ids, preview_times, provenance, scratch)
 
         if previews is None:
@@ -242,8 +265,10 @@ def render(root, index, args):
             except OSError as error:
                 raise OSError(f"{PREVIEW_DIRECTORY}: {error}") from error
             previews = outputs.enter_context(open_render_previews(gallery))
-        for shader_id in shader_ids:
-            update_preview(previews, scratch / f"{shader_id}.webp")
+            check_render_device(scratch_device, previews, PREVIEW_DIRECTORY)
+        changed = [path for path in preview_paths if preview_needs_update(previews, path, scratch / path.name)]
+        for path in changed:
+            replace_render_output(scratch / path.name, previews, path)
         replace_render_output(staged_manifest, gallery, PREVIEW_DIRECTORY.parent / PROVENANCE_FILENAME)
 
     print(f"Rendered {len(shader_ids)} gallery stills in {root / PREVIEW_DIRECTORY}")
@@ -637,19 +662,16 @@ def process_status(returncode):
 
 
 class AssemblyError(ValueError):
-    def __init__(self, shader_id, returncode, stderr_tail, truncated):
-        message = f"Could not assemble shader {shader_id!r} ({process_status(returncode)})"
+    def __init__(self, shader_id, reason, excerpt):
+        message = f"Could not assemble shader {shader_id!r} ({reason})"
         super().__init__(message)
-        self.summary = message
-        if truncated:
-            self.summary += "\n[Start of checker output truncated. See the step log.]"
-        excerpt = stderr_tail.decode("utf-8", errors="ignore").rstrip()
-        if excerpt:
-            self.summary += f"\n{excerpt}"
+        self.summary = f"{message}\n{excerpt}" if excerpt else message
 
 
 def run_assembly(command, shader_id):
+    head = bytearray()
     tail = bytearray()
+    tail_limit = CHECKER_SUMMARY_LIMIT - CHECKER_SUMMARY_HEAD
     truncated = False
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
@@ -658,19 +680,26 @@ def run_assembly(command, shader_id):
         text = decoder.decode(chunk, final=final)
         sys.stderr.write(text)
         sys.stderr.flush()
-        tail.extend(text.encode("utf-8"))
-        if len(tail) > CHECKER_SUMMARY_LIMIT:
-            del tail[:-CHECKER_SUMMARY_LIMIT]
+        encoded = text.encode("utf-8")
+        head_remaining = CHECKER_SUMMARY_HEAD - len(head)
+        head.extend(encoded[:head_remaining])
+        tail.extend(encoded[head_remaining:])
+        if len(tail) > tail_limit:
+            del tail[:-tail_limit]
             truncated = True
 
-    with subprocess.Popen(command, stderr=subprocess.PIPE) as checker:
+    deadline = monotonic() + CHECKER_TIMEOUT
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE) as checker:
         try:
             descriptor = checker.stderr.fileno()
             os.set_blocking(descriptor, False)
             with selectors.DefaultSelector() as selector:
                 selector.register(descriptor, selectors.EVENT_READ)
                 while checker.poll() is None:
-                    if not selector.select(timeout=0.1):
+                    remaining_time = deadline - monotonic()
+                    if remaining_time <= 0:
+                        break
+                    if not selector.select(timeout=min(0.1, remaining_time)):
                         continue
                     try:
                         chunk = os.read(descriptor, 8192)
@@ -679,6 +708,15 @@ def run_assembly(command, shader_id):
                     if not chunk:
                         break
                     forward(chunk)
+
+            try:
+                status = checker.wait(timeout=max(0, deadline - monotonic()))
+            except subprocess.TimeoutExpired:
+                checker.kill()
+                checker.wait()
+                failure = f"timed out after {CHECKER_TIMEOUT} seconds"
+            else:
+                failure = process_status(status) if status else None
 
             # An inherited writer can outlive the checker. Drain only the bytes already queued.
             queued = array("i", [0])
@@ -690,15 +728,22 @@ def run_assembly(command, shader_id):
                     break
                 forward(chunk)
                 remaining -= len(chunk)
-            status = checker.wait()
         except BaseException:
             checker.kill()
             checker.wait()
             raise
 
     forward(b"", final=True)
-    if status:
-        raise AssemblyError(shader_id, status, tail, truncated)
+    if failure is not None:
+        if truncated:
+            excerpt = "\n".join((
+                head.decode("utf-8", errors="ignore").rstrip(),
+                "[Middle of checker output omitted. See the step log.]",
+                tail.decode("utf-8", errors="ignore").rstrip(),
+            ))
+        else:
+            excerpt = (head + tail).decode("utf-8").rstrip()
+        raise AssemblyError(shader_id, failure, excerpt)
 
 
 def copy_previews(root, indexed, destination, report_warning):
@@ -733,18 +778,36 @@ def copy_previews(root, indexed, destination, report_warning):
     return copied, orphans
 
 
+@contextmanager
+def asset_io(path):
+    try:
+        yield
+    except OSError as error:
+        raise OSError(error.errno, error.strerror or str(error), str(path)) from error
+
+
 def copy_gallery_assets(root, destination):
     gallery = Path("gallery")
     with open_input_directory(root, gallery) as directory:
         for name in ("style.css", "gallery.js"):
-            path = gallery / name
-            try:
-                with open_regular_input(directory, name) as source, (destination / name).open("wb") as target:
-                    shutil.copyfileobj(source, target)
-            except FileNotFoundError as error:
-                raise FileNotFoundError(error.errno, error.strerror, str(path)) from error
-            except OSError as error:
-                raise OSError(f"{path}: {error}") from error
+            source_path = gallery / name
+            target_path = destination / name
+            with ExitStack() as files:
+                with asset_io(source_path):
+                    source = files.enter_context(open_regular_input(directory, name))
+                with asset_io(target_path):
+                    target = target_path.open("wb")
+                try:
+                    while True:
+                        with asset_io(source_path):
+                            chunk = source.read(64 * 1024)
+                        if not chunk:
+                            break
+                        with asset_io(target_path):
+                            target.write(chunk)
+                finally:
+                    with asset_io(target_path):
+                        target.close()
 
 
 def build_site(root, index, build_warning, checker_artifact):

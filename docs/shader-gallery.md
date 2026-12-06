@@ -12,7 +12,7 @@ Use Xcode with the Metal Toolchain component, Python 3.9 or later, and `cwebp` (
 
 The command completes the [native preflight](shader-authoring.md#native-checker-preflight), runs compile validation, and renders each indexed scene at 960×540. Add `--shader aurora` to render one scene, or repeat `--shader` to select several. The default sample is three seconds. Add an indexed ID and a nonnegative numeric timestamp in seconds to `gallery/preview-times.json` when another frame is more representative.
 
-Build and serve the gallery locally. The site builder works on macOS and Linux and fetches the pinned portable checker from GitHub by default. To use a prepared checker, pass `build --checker-artifact PATH`. The build verifies its SHA-256 against the library lock.
+Build and serve the gallery locally. The site builder works on macOS and Linux and fetches the pinned portable checker from GitHub by default. To use a prepared checker, pass `build --checker-artifact PATH`. The build verifies its SHA-256 against the library lock and allows up to 30 seconds to assemble each shader.
 
 ```sh
 python3 -I tools/shader_gallery.py build
@@ -23,7 +23,7 @@ Open [the local gallery](http://127.0.0.1:8000/). The local server uses `/`. Che
 
 Commit the reviewed WebP stills from `gallery/previews/` and the updated `gallery/preview-provenance.json` with the matching source changes. The render command records each selected still's assembled-source hash, WebP hash, and frame time. Refresh stills when a shader, one of its declared shared sources, or its timestamp changes. Remove its still, provenance record, and any timestamp override when a shader leaves the index. Raw renders and the generated site stay in ignored storage.
 
-Render requires `gallery/` and any existing `gallery/previews/` to be real directories in the checkout. It creates a missing `gallery/previews/` when installing the stills. If a selected still is a symlink, render replaces the link itself with the new WebP. Render every indexed shader to replace a provenance symlink or rebuild a provenance file that cannot be parsed as a JSON object with unique keys. Run `render` without `--shader` or list every indexed ID with repeated `--shader` flags.
+Render requires `gallery/` and any existing `gallery/previews/` to be real directories in the checkout. Keep `.cache/gallery`, `gallery/`, and `gallery/previews/` on the same filesystem so render can move the finished files into place. Render validates existing destinations before running the native tool and creates a missing `gallery/previews/` when installing the stills. If a selected still is a symlink, render replaces the link itself with the new WebP. Render every indexed shader to replace a provenance symlink or rebuild a provenance file that cannot be parsed as a JSON object with unique keys. Run `render` without `--shader` or list every indexed ID with repeated `--shader` flags.
 
 The build warns when a still has missing or mismatched provenance and keeps it visible. It also reports preview files and records for shaders that have left the index. A card with a missing or rejected still shows its metadata palette and keeps its download available. Every shader requires a valid metadata palette. **View shader body** links to the build's Git commit. Local builds warn about uncommitted shader inputs, and links from unpublished commits may become available after push.
 

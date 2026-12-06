@@ -1,5 +1,6 @@
 import contextlib
 import errno
+import fcntl
 import html
 import importlib
 import io
@@ -881,6 +882,7 @@ class RenderRecoveryTests(unittest.TestCase):
         (gallery / "previews").mkdir(parents=True)
         (gallery / "preview-times.json").write_text("{}", encoding="utf-8")
         self.manifest = gallery / "preview-provenance.json"
+        self.lock = gallery / ".render.lock"
         self.manifest.write_text("{", encoding="utf-8")
         self.preview = gallery / "previews/aurora.webp"
         self.preview.write_bytes(b"old still")
@@ -1151,23 +1153,23 @@ class RenderRecoveryTests(unittest.TestCase):
         self.assertFalse(self.temporary_outputs())
 
     def prepare_partial_install(self):
-        # In index order: aurora is new, nebula is identical, and waves already exists with
-        # different bytes. Where deletion is denied, aurora installs and waves cannot be replaced.
-        self.index = {"shaders": ["aurora", "nebula", "waves"]}
+        # Aurora is new, waves fails to replace, nebula is identical, and starfield is pending.
+        self.index = {"shaders": ["aurora", "waves", "nebula", "starfield"]}
         self.preview.unlink()
-        nebula = self.preview.with_name("nebula.webp")
-        nebula.write_bytes(b"encoded still")
-        waves = self.preview.with_name("waves.webp")
-        waves.write_bytes(b"old waves")
-        records = {
-            "nebula": {"previewSha256": GALLERY["file_hash"](nebula), "sourceSha256": "old", "timeSeconds": 1},
-            "waves": {"previewSha256": GALLERY["file_hash"](waves), "sourceSha256": "old", "timeSeconds": 1},
-        }
+        records = {}
+        for shader_id, content in (
+            ("waves", b"old waves"), ("nebula", b"encoded still"), ("starfield", b"old starfield"),
+        ):
+            still = self.preview.with_name(f"{shader_id}.webp")
+            still.write_bytes(content)
+            records[shader_id] = {
+                "previewSha256": GALLERY["file_hash"](still), "sourceSha256": "old", "timeSeconds": 1,
+            }
         self.manifest.write_text(json.dumps(records), encoding="utf-8")
-        return waves, records
+        return records
 
     def test_partial_install_records_installed_stills_in_provenance(self):
-        waves, records = self.prepare_partial_install()
+        records = self.prepare_partial_install()
         warnings = []
 
         with self.restrict_previews(allow_new_entries=True):
@@ -1176,19 +1178,21 @@ class RenderRecoveryTests(unittest.TestCase):
                     self.run_render()
 
         manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
-        self.assertEqual(set(manifest), {"aurora", "nebula", "waves"})
+        self.assertEqual(set(manifest), set(self.index["shaders"]))
         for shader_id in ("aurora", "nebula"):
             still = self.preview.with_name(f"{shader_id}.webp")
             self.assertEqual(still.read_bytes(), b"encoded still")
             self.assertEqual(manifest[shader_id]["previewSha256"], GALLERY["file_hash"](still))
             self.assertEqual(manifest[shader_id]["timeSeconds"], GALLERY["DEFAULT_TIME"])
-        self.assertEqual(manifest["waves"], records["waves"])
-        self.assertEqual(waves.read_bytes(), b"old waves")
+        for shader_id in ("waves", "starfield"):
+            still = self.preview.with_name(f"{shader_id}.webp")
+            self.assertEqual(manifest[shader_id], records[shader_id])
+            self.assertEqual(GALLERY["file_hash"](still), records[shader_id]["previewSha256"])
         self.assertFalse(self.temporary_outputs())
         self.assertTrue(any(
             message.startswith("Recorded installed stills in gallery/preview-provenance.json: "
                                "gallery/previews/aurora.webp.")
-            and "gallery/previews/waves.webp and any stills after it" in message
+            and "gallery/previews/waves.webp and later pending new or changed stills were preserved" in message
             for message in warnings
         ), warnings)
 
@@ -1217,6 +1221,116 @@ class RenderRecoveryTests(unittest.TestCase):
             and "I/O error" in message
             for message in warnings
         ), warnings)
+
+    def test_partial_recovery_can_use_space_from_the_obsolete_manifest(self):
+        records = self.prepare_partial_install()
+        original_open = os.open
+
+        def open_with_manifest_quota(path, flags, *args, **kwargs):
+            if flags & os.O_CREAT and str(path).startswith(f".{self.manifest.name}.") and self.temporary_outputs():
+                raise OSError(errno.ENOSPC, "Space for only one temporary provenance file", path)
+            return original_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(os, "open", open_with_manifest_quota), self.restrict_previews(allow_new_entries=True):
+            with self.assertRaisesRegex(OSError, r"gallery/previews/waves\.webp: .*Operation not permitted"):
+                self.run_render()
+
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["aurora"]["previewSha256"], GALLERY["file_hash"](self.preview))
+        self.assertEqual(manifest["waves"], records["waves"])
+        self.assertFalse(self.temporary_outputs())
+
+    def test_overlapping_renders_preserve_disjoint_records(self):
+        original_flock = fcntl.flock
+
+        def flock_without_waiting(descriptor, operation):
+            # A lock taken too early would deadlock when the second render runs in this callback.
+            return original_flock(descriptor, operation | fcntl.LOCK_NB)
+
+        for deny_replacement in (False, True):
+            with self.subTest(deny_replacement=deny_replacement):
+                records = self.prepare_partial_install()
+                self.index["shaders"].append("kaleidoscope")
+                disjoint = self.preview.with_name("kaleidoscope.webp")
+                disjoint.unlink(missing_ok=True)
+                separate_record = None
+
+                def publish_disjoint_render():
+                    nonlocal separate_record
+                    if separate_record is None:
+                        self.run_render(["kaleidoscope"])
+                        separate_record = json.loads(self.manifest.read_text(encoding="utf-8"))["kaleidoscope"]
+
+                with mock.patch.object(fcntl, "flock", flock_without_waiting):
+                    if deny_replacement:
+                        with self.restrict_previews(allow_new_entries=True):
+                            with self.assertRaisesRegex(OSError, r"gallery/previews/waves\.webp: .*Operation not permitted"):
+                                self.run_render(["aurora", "waves"], during_native=publish_disjoint_render)
+                    else:
+                        self.run_render(["aurora", "waves"], during_native=publish_disjoint_render)
+
+                manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+                self.assertEqual(manifest["kaleidoscope"], separate_record)
+                self.assertEqual(manifest["kaleidoscope"]["previewSha256"], GALLERY["file_hash"](disjoint))
+                self.assertEqual(manifest["aurora"]["previewSha256"], GALLERY["file_hash"](self.preview))
+                if deny_replacement:
+                    self.assertEqual(manifest["waves"], records["waves"])
+                else:
+                    self.assertEqual(manifest["waves"]["timeSeconds"], GALLERY["DEFAULT_TIME"])
+                self.assertFalse(self.temporary_outputs())
+
+    def test_render_holds_publication_lock_through_recovery_and_releases_on_error(self):
+        self.prepare_partial_install()
+        original_replace = os.replace
+        run_probe = subprocess.run
+        busy_exits = 75
+        probe_script = """
+import errno, fcntl, sys
+with open(sys.argv[1], "r+b") as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        if error.errno not in (errno.EACCES, errno.EAGAIN):
+            raise
+        sys.exit(int(sys.argv[2]))
+"""
+        checked = []
+
+        def probe_lock():
+            return run_probe(
+                [sys.executable, "-I", "-B", "-c", probe_script, str(self.lock), str(busy_exits)],
+                capture_output=True, timeout=10,
+            )
+
+        def replace(source, destination, **kwargs):
+            if destination in (self.preview.name, self.manifest.name):
+                probe = probe_lock()
+                self.assertEqual(probe.returncode, busy_exits, probe.stderr)
+                checked.append(destination)
+            return original_replace(source, destination, **kwargs)
+
+        with mock.patch.object(os, "replace", replace), self.restrict_previews(allow_new_entries=True):
+            with self.assertRaisesRegex(OSError, r"gallery/previews/waves\.webp: .*Operation not permitted"):
+                self.run_render()
+
+        self.assertEqual(checked, [self.preview.name, self.manifest.name])
+        probe = probe_lock()
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    def test_render_rejects_an_invalid_publication_lock_before_installing_outputs(self):
+        for entry_type in ("symlink", "fifo"):
+            with self.subTest(entry_type=entry_type):
+                if entry_type == "symlink":
+                    self.lock.symlink_to(self.preview)
+                else:
+                    os.mkfifo(self.lock)
+                original = self.gallery_snapshot()
+
+                with self.assertRaisesRegex(OSError, r"gallery/\.render\.lock"):
+                    self.run_render()
+
+                self.assertEqual(self.gallery_snapshot(), original)
+                self.lock.unlink()
 
     def test_no_temporary_output_exists_during_native_work(self):
         self.run_render(during_native=lambda: self.assertFalse(self.temporary_outputs()))
@@ -1262,9 +1376,9 @@ class RenderRecoveryTests(unittest.TestCase):
             if stat.S_ISDIR(os.fstat(descriptor).st_mode):
                 raise OSError(errno.EIO, "I/O error")
 
-        fcntl_module = SimpleNamespace(F_FULLFSYNC=51, fcntl=full_sync)
-        with mock.patch.dict(self.render.__globals__, {"fcntl": fcntl_module, "warn": warnings.append}):
-            self.run_render()
+        with mock.patch.object(fcntl, "F_FULLFSYNC", 51, create=True), mock.patch.object(fcntl, "fcntl", full_sync):
+            with mock.patch.dict(self.render.__globals__, {"warn": warnings.append}):
+                self.run_render()
 
         self.assert_provenance_rebuilt()
         self.assertTrue(any(
@@ -1343,19 +1457,19 @@ class RenderRecoveryTests(unittest.TestCase):
             if operation == "sync" and stat.S_ISREG(os.fstat(descriptor).st_mode):
                 raise OSError(errno.ENOSPC, "disk full")
 
-        fcntl_module = SimpleNamespace(F_FULLFSYNC=51, fcntl=full_sync)
         for operation in ("write", "flush", "sync", "close"):
             with self.subTest(operation=operation):
-                with mock.patch.dict(self.render.__globals__, {"open": open_provenance, "fcntl": fcntl_module}):
-                    with self.assertRaises(OSError) as caught:
-                        self.run_render()
+                with mock.patch.object(fcntl, "F_FULLFSYNC", 51, create=True), mock.patch.object(fcntl, "fcntl", full_sync):
+                    with mock.patch.dict(self.render.__globals__, {"open": open_provenance}):
+                        with self.assertRaises(OSError) as caught:
+                            self.run_render()
 
                 self.assertRegex(caught.exception.filename, r"^gallery/\.preview-provenance\.json\.[0-9a-f]{16}\.tmp$")
                 self.assertEqual(caught.exception.errno, errno.ENOSPC)
                 self.assertEqual(self.preview.read_bytes(), b"old still")
                 self.assertFalse(self.preview.with_name("waves.webp").exists())
                 self.assertEqual(self.manifest.read_bytes(), original_provenance)
-                self.assertEqual(set(self.manifest.parent.iterdir()), original_entries)
+                self.assertEqual(set(self.manifest.parent.iterdir()), original_entries | {self.lock})
 
     def test_render_rejects_a_linked_preview_directory_before_native_work(self):
         original_open = os.open

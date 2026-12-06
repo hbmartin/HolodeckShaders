@@ -35,6 +35,7 @@ CHECKER_SUMMARY_HEAD = 512
 CHECKER_TIMEOUT = 30
 PREVIEW_DIRECTORY = Path("gallery/previews")
 PROVENANCE_PATH = PREVIEW_DIRECTORY.parent / "preview-provenance.json"
+RENDER_LOCK_PATH = PREVIEW_DIRECTORY.parent / ".render.lock"
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DUPLICATE_TIMESTAMP = object()
 SHADER_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -193,18 +194,36 @@ def output_is_link(directory, path):
 
 
 @contextmanager
-def open_render_previews(gallery):
+def open_render_previews(gallery, *, missing_ok=False):
     try:
         descriptor = os.open(PREVIEW_DIRECTORY.name, DIRECTORY_FLAGS, dir_fd=gallery)
     except OSError as error:
-        raise OSError(error.errno, error.strerror, str(PREVIEW_DIRECTORY)) from error
+        if not (missing_ok and isinstance(error, FileNotFoundError)):
+            raise OSError(error.errno, error.strerror, str(PREVIEW_DIRECTORY)) from error
+        descriptor = None
     try:
         yield descriptor
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+@contextmanager
+def lock_render_publication(gallery):
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    with file_io(RENDER_LOCK_PATH):
+        descriptor = os.open(RENDER_LOCK_PATH.name, flags, 0o666, dir_fd=gallery)
+    try:
+        with file_io(RENDER_LOCK_PATH):
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise OSError("expected a regular file")
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
     finally:
         os.close(descriptor)
 
 
-def read_render_provenance(root, gallery, *, full_render):
+def read_render_provenance(root, gallery, *, full_render, warn_rebuild=True):
     try:
         if output_is_link(gallery, PROVENANCE_PATH):
             raise ValueError(f"{PROVENANCE_PATH}: provenance is a symlink")
@@ -215,7 +234,8 @@ def read_render_provenance(root, gallery, *, full_render):
                 f"{error}. Rebuild preview provenance with a full render. "
                 "Omit --shader or list every indexed ID with repeated --shader flags."
             ) from error
-        warn(f"{error}. Rebuilding preview provenance with a full render.")
+        if warn_rebuild:
+            warn(f"{error}. Rebuilding preview provenance with a full render.")
         return {}
 
 
@@ -260,12 +280,14 @@ def install_render_provenance(gallery, staged):
         warn(f"Could not flush {PREVIEW_DIRECTORY.parent}/ to disk after installing {PROVENANCE_PATH}: {error}")
 
 
-def record_installed_stills(gallery, cleanup, previous, provenance, selected, installed, pending):
-    # A later still failed to install. Record the stills already in place, and keep the
-    # previous records for the rest, so provenance still describes the stills on disk.
-    recorded = dict(previous)
-    recorded.update((shader_id, provenance[shader_id]) for shader_id, path in selected if path not in pending)
-    names = ", ".join(str(path) for path in installed)
+def record_installed_stills(gallery, cleanup, previous, staged_records, installed, pending):
+    # Keep the refreshed records for installed and byte-identical stills.
+    completed = dict(staged_records)
+    for shader_id, _ in pending:
+        del completed[shader_id]
+    recorded = {**previous, **completed}
+    names = ", ".join(str(path) for _, path in installed)
+    _, failed_path = pending[0]
     try:
         install_render_provenance(gallery, stage_render_provenance(gallery, cleanup, recorded))
     except OSError as error:
@@ -276,7 +298,7 @@ def record_installed_stills(gallery, cleanup, previous, provenance, selected, in
     else:
         warn(
             f"Recorded installed stills in {PROVENANCE_PATH}: {names}. "
-            f"{pending[0]} and any stills after it keep their previous records."
+            f"Any previous records for {failed_path} and later pending new or changed stills were preserved."
         )
 
 
@@ -333,7 +355,11 @@ def preview_needs_update(previews, path, staged):
         raise OSError(f"{path}: {error}") from error
 
 
-def check_render_device(scratch_device, directory, path):
+def check_render_device(scratch_device, gallery, previews):
+    if previews is None:
+        directory, path = gallery, PREVIEW_DIRECTORY.parent
+    else:
+        directory, path = previews, PREVIEW_DIRECTORY
     if os.fstat(directory).st_dev != scratch_device:
         raise OSError(
             f".cache/gallery is on a different filesystem from {path}/. "
@@ -350,41 +376,42 @@ def render(root, index, args):
     if unknown:
         raise ValueError(f"Unknown indexed shader: {', '.join(sorted(unknown))}")
     shader_ids = [shader_id for shader_id in indexed if shader_id in requested]
-    preview_paths = [PREVIEW_DIRECTORY / f"{shader_id}.webp" for shader_id in shader_ids]
+    preview_paths = {shader_id: PREVIEW_DIRECTORY / f"{shader_id}.webp" for shader_id in shader_ids}
+    full_render = len(shader_ids) == len(indexed)
 
     with ExitStack() as outputs:
         gallery = outputs.enter_context(open_input_directory(root, PREVIEW_DIRECTORY.parent))
-        try:
-            previews = outputs.enter_context(open_render_previews(gallery))
-        except FileNotFoundError:
-            previews = None
-        if previews is not None:
-            for path in preview_paths:
-                output_is_link(previews, path)
-        provenance = read_render_provenance(root, gallery, full_render=len(shader_ids) == len(indexed))
-        # stage_render replaces whole records, so a shallow copy keeps the previous ones.
-        previous = dict(provenance)
-        cache = root / ".cache/gallery"
-        cache.mkdir(parents=True, exist_ok=True)
-        scratch = Path(outputs.enter_context(tempfile.TemporaryDirectory(dir=cache)))
-        scratch_device = scratch.stat().st_dev
-        # Only stills move out of scratch. A missing previews directory is created in gallery/.
-        if previews is None:
-            check_render_device(scratch_device, gallery, PREVIEW_DIRECTORY.parent)
-        else:
-            check_render_device(scratch_device, previews, PREVIEW_DIRECTORY)
-        check_output_writable(gallery, PREVIEW_DIRECTORY.parent)
-        # Identical stills need only read access, so a read-only previews directory is not an error yet.
-        if previews is not None and not os.access(PREVIEW_DIRECTORY.name, os.W_OK, dir_fd=gallery):
-            warn(
-                f"{PREVIEW_DIRECTORY}/ is not writable. Render will fail after native work "
-                "if a selected still is new or changed."
-            )
-        stage_render(root, shader_ids, preview_times, provenance, scratch)
+        with open_render_previews(gallery, missing_ok=True) as previews:
+            if previews is not None:
+                for path in preview_paths.values():
+                    output_is_link(previews, path)
+            read_render_provenance(root, gallery, full_render=full_render, warn_rebuild=False)
+            cache = root / ".cache/gallery"
+            cache.mkdir(parents=True, exist_ok=True)
+            scratch = Path(outputs.enter_context(tempfile.TemporaryDirectory(dir=cache)))
+            check_render_device(scratch.stat().st_dev, gallery, previews)
+            check_output_writable(gallery, PREVIEW_DIRECTORY.parent)
+            # Identical stills need only read access.
+            if previews is not None and not os.access(PREVIEW_DIRECTORY.name, os.W_OK, dir_fd=gallery):
+                warn(
+                    f"{PREVIEW_DIRECTORY}/ is not writable. Render will fail after native work "
+                    "if a selected still is new or changed."
+                )
+        staged_records = {}
+        stage_render(root, shader_ids, preview_times, staged_records, scratch)
+        publish_render(root, gallery, scratch, preview_paths, staged_records, full_render=full_render)
 
-        # Create the temporary provenance file only after native work, so an interrupted
-        # render rarely leaves one behind. It is complete on disk before any still moves.
-        staged_manifest = stage_render_provenance(gallery, outputs, provenance)
+    print(f"Rendered {len(shader_ids)} gallery stills in {root / PREVIEW_DIRECTORY}")
+
+
+def publish_render(root, gallery, scratch, preview_paths, staged_records, *, full_render):
+    with lock_render_publication(gallery), ExitStack() as outputs:
+        # Another render may have published while this one was staging.
+        previous = read_render_provenance(root, gallery, full_render=full_render)
+        previews = outputs.enter_context(open_render_previews(gallery, missing_ok=True))
+        scratch_device = scratch.stat().st_dev
+        check_render_device(scratch_device, gallery, previews)
+        staged_manifest = stage_render_provenance(gallery, outputs, {**previous, **staged_records})
 
         if previews is None:
             try:
@@ -394,21 +421,23 @@ def render(root, index, args):
             except OSError as error:
                 raise OSError(f"{PREVIEW_DIRECTORY}: {error}") from error
             previews = outputs.enter_context(open_render_previews(gallery))
-            check_render_device(scratch_device, previews, PREVIEW_DIRECTORY)
-        changed = [path for path in preview_paths if preview_needs_update(previews, path, scratch / path.name)]
-        for position, path in enumerate(changed):
+            check_render_device(scratch_device, gallery, previews)
+
+        changed = [
+            (shader_id, path) for shader_id, path in preview_paths.items()
+            if preview_needs_update(previews, path, scratch / path.name)
+        ]
+        for position, (_, path) in enumerate(changed):
             try:
                 replace_render_output(scratch / path.name, previews, path)
             except OSError:
                 if position:
+                    remove_staged_provenance(gallery, staged_manifest)
                     record_installed_stills(
-                        gallery, outputs, previous, provenance, zip(shader_ids, preview_paths),
-                        changed[:position], changed[position:],
+                        gallery, outputs, previous, staged_records, changed[:position], changed[position:],
                     )
                 raise
         install_render_provenance(gallery, staged_manifest)
-
-    print(f"Rendered {len(shader_ids)} gallery stills in {root / PREVIEW_DIRECTORY}")
 
 
 def stage_render(root, shader_ids, preview_times, provenance, scratch):

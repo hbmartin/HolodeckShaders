@@ -5,3 +5,4 @@ __pycache__/
 shaders/*/preview.png
 shaders/*/preview.json
 /gallery/**/.*.tmp
+/gallery/.render.lock

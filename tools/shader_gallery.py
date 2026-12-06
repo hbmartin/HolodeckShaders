@@ -235,9 +235,34 @@ def reserve_render_provenance(gallery, cleanup):
         cleanup.callback(remove_staged_provenance, gallery, name)
         return descriptor
 
-    with file_io(PROVENANCE_PATH):
+    with file_io(PROVENANCE_PATH.with_name(name)):
         target = open(name, "x", encoding="utf-8", opener=open_relative)
     return name, target
+
+
+def check_output_writable(directory, path):
+    name = f".shader-gallery.{token_hex(8)}.tmp"
+    try:
+        descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+    except OSError as error:
+        raise OSError(error.errno, f"cannot create files in {path}/: {error.strerror or error}") from error
+    os.close(descriptor)
+    try:
+        os.unlink(name, dir_fd=directory)
+    except OSError as error:
+        raise OSError(error.errno, f"cannot remove {path / name}: {error.strerror or error}") from error
+
+
+def sync_descriptor(descriptor):
+    # On macOS, fsync leaves data in the drive cache, so it can still be lost on power failure.
+    full_sync = getattr(fcntl, "F_FULLFSYNC", None)
+    if full_sync is not None:
+        try:
+            fcntl.fcntl(descriptor, full_sync)
+            return
+        except OSError:
+            pass
+    os.fsync(descriptor)
 
 
 def replace_render_output(staged, directory, path, *, source_directory=None):
@@ -269,7 +294,8 @@ def check_render_device(scratch_device, directory, path):
     if os.fstat(directory).st_dev != scratch_device:
         raise OSError(
             f".cache/gallery is on a different filesystem from {path}/. "
-            "Place .cache/gallery, gallery/, and gallery/previews/ on the same filesystem."
+            "Render moves stills from .cache/gallery into gallery/previews/ and creates that "
+            "directory in gallery/ when it is missing. Keep them on the same filesystem."
         )
 
 
@@ -297,14 +323,25 @@ def render(root, index, args):
         cache.mkdir(parents=True, exist_ok=True)
         scratch = Path(outputs.enter_context(tempfile.TemporaryDirectory(dir=cache)))
         scratch_device = scratch.stat().st_dev
-        check_render_device(scratch_device, gallery, PREVIEW_DIRECTORY.parent)
-        if previews is not None:
+        # Only stills move out of scratch. A missing previews directory is created in gallery/.
+        if previews is None:
+            check_render_device(scratch_device, gallery, PREVIEW_DIRECTORY.parent)
+        else:
             check_render_device(scratch_device, previews, PREVIEW_DIRECTORY)
+        check_output_writable(gallery, PREVIEW_DIRECTORY.parent)
+        if previews is not None:
+            check_output_writable(previews, PREVIEW_DIRECTORY)
+        stage_render(root, shader_ids, preview_times, provenance, scratch)
+
+        # Create the temporary provenance file only after native work, so an interrupted
+        # render rarely leaves one behind. It is complete on disk before any still moves.
         staged_manifest, target = reserve_render_provenance(gallery, outputs)
-        with close_output(target, PROVENANCE_PATH):
-            stage_render(root, shader_ids, preview_times, provenance, scratch)
-            with file_io(PROVENANCE_PATH):
+        staged_path = PROVENANCE_PATH.with_name(staged_manifest)
+        with close_output(target, staged_path):
+            with file_io(staged_path):
                 target.write(json.dumps(provenance, indent=2, sort_keys=True) + "\n")
+                target.flush()
+                sync_descriptor(target.fileno())
 
         if previews is None:
             try:
@@ -319,6 +356,10 @@ def render(root, index, args):
         for path in changed:
             replace_render_output(scratch / path.name, previews, path)
         replace_render_output(staged_manifest, gallery, PROVENANCE_PATH, source_directory=gallery)
+        try:
+            sync_descriptor(gallery)
+        except OSError as error:
+            warn(f"Could not flush {PREVIEW_DIRECTORY.parent}/ to disk after installing {PROVENANCE_PATH}: {error}")
 
     print(f"Rendered {len(shader_ids)} gallery stills in {root / PREVIEW_DIRECTORY}")
 

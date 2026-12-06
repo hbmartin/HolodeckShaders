@@ -1,6 +1,7 @@
 """Render reviewed gallery stills and build a static site from the indexed library."""
 
 import argparse
+from contextlib import contextmanager, ExitStack
 import hashlib
 import html
 import json
@@ -10,6 +11,7 @@ import re
 import reprlib
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,6 +21,8 @@ REPOSITORY = "https://github.com/hbmartin/HolodeckShaders"
 WIDTH, HEIGHT = 960, 540
 DEFAULT_TIME = 3
 MAX_METAL_TIME = 3.4028234663852886e38
+STEP_SUMMARY_LIMIT = 1024 * 1024
+CHECKER_SUMMARY_LIMIT = 2 * 1024
 PROVENANCE_FILENAME = "preview-provenance.json"
 DUPLICATE_TIMESTAMP = object()
 SHADER_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -26,8 +30,38 @@ KEY_REPR = reprlib.Repr()
 KEY_REPR.maxstring = 120
 
 
-def read_json(path, *, object_pairs_hook=None, parse_int=int):
-    contents = path.read_text(encoding="utf-8")
+@contextmanager
+def open_input_directory(root, path):
+    if path.is_absolute() or ".." in path.parts:
+        raise OSError(f"{path}: expected a checkout-relative directory")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    descriptor = os.open(root, flags)
+    try:
+        for part in path.parts:
+            child = os.open(part, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def open_regular_input(directory, name):
+    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise OSError(f"{name!r}: expected a regular file")
+        with os.fdopen(descriptor, "rb", closefd=False) as source:
+            yield source
+    finally:
+        os.close(descriptor)
+
+
+def read_json(root, path, *, object_pairs_hook=None, parse_int=int):
+    with open_input_directory(root, path.parent) as directory:
+        with open_regular_input(directory, path.name) as source:
+            contents = source.read().decode("utf-8")
     try:
         return json.loads(contents, object_pairs_hook=object_pairs_hook, parse_int=parse_int)
     except RecursionError as error:
@@ -50,11 +84,15 @@ def timestamp_object(pairs):
     return values
 
 
-def read_preview_config(path, *, object_pairs_hook=unique_object, parse_int=int):
+def read_preview_config(root, path, *, object_pairs_hook=unique_object, parse_int=int):
     try:
-        config = read_json(path, object_pairs_hook=object_pairs_hook, parse_int=parse_int)
+        config = read_json(root, path, object_pairs_hook=object_pairs_hook, parse_int=parse_int)
         if not isinstance(config, dict):
             raise ValueError("expected a JSON object")
+    except FileNotFoundError:
+        raise
+    except OSError as error:
+        raise OSError(f"{path}: {error}") from error
     except ValueError as error:
         raise ValueError(f"{path.name}: {error}") from error
     return config
@@ -64,11 +102,11 @@ def valid_timestamp(value):
     return type(value) in (int, float) and 0 <= value <= MAX_METAL_TIME
 
 
-def read_preview_times(gallery, indexed, *, warn=None):
-    path = gallery / "preview-times.json"
+def read_preview_times(root, indexed, *, warn=None):
+    path = Path("gallery/preview-times.json")
     # The native renderer consumes floating-point seconds. Parsing numbers this way
     # also lets the build diagnose arbitrarily large integers one entry at a time.
-    times = read_preview_config(path, object_pairs_hook=timestamp_object, parse_int=float)
+    times = read_preview_config(root, path, object_pairs_hook=timestamp_object, parse_int=float)
     unknown = set(times) - set(indexed)
     if unknown:
         message = f"{path.name}: unknown indexed shaders: {format_keys(unknown)}"
@@ -93,9 +131,9 @@ def read_preview_times(gallery, indexed, *, warn=None):
     return times
 
 
-def read_provenance(gallery):
+def read_provenance(root):
     try:
-        return read_preview_config(gallery / PROVENANCE_FILENAME)
+        return read_preview_config(root, Path("gallery") / PROVENANCE_FILENAME)
     except FileNotFoundError:
         return {}
 
@@ -108,13 +146,13 @@ def render(root, index, args):
     gallery = root / "gallery"
     indexed = index["shaders"]
     requested = set(args.shader or indexed)
-    preview_times = read_preview_times(gallery, indexed)
+    preview_times = read_preview_times(root, indexed)
     unknown = requested - set(indexed)
     if unknown:
         raise ValueError(f"Unknown indexed shader: {', '.join(sorted(unknown))}")
     shader_ids = [shader_id for shader_id in indexed if shader_id in requested]
     try:
-        provenance = read_provenance(gallery)
+        provenance = read_provenance(root)
     except ValueError as error:
         if len(shader_ids) != len(indexed):
             raise ValueError(
@@ -195,7 +233,7 @@ def render(root, index, args):
 
 def read_gallery_metadata(root, path, *, has_preview):
     try:
-        metadata = read_json(root / path)
+        metadata = read_json(root, path, object_pairs_hook=unique_object)
     except (OSError, ValueError) as error:
         raise ValueError(f"{path}: {error}") from error
 
@@ -206,8 +244,13 @@ def read_gallery_metadata(root, path, *, has_preview):
         if field not in metadata:
             raise ValueError(f"{path}: missing field {field!r}")
     for field in ("name", "description"):
-        if not isinstance(metadata.get(field, ""), str):
+        value = metadata.get(field, "")
+        if not isinstance(value, str):
             raise ValueError(f"{path}: {field} must be a string")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise ValueError(f"{path}: {field} must be valid UTF-8 text") from error
     shared = metadata["shared"]
     if not isinstance(shared, list) or not all(isinstance(part, str) for part in shared):
         raise ValueError(f"{path}: shared must be a list of strings")
@@ -343,21 +386,37 @@ def uncommitted_inputs(root, metadata_by_id):
     )
 
 
-def write_warning_summary(warnings, *, failed=False):
+def write_warning_summary(warnings, *, failed=False, failure_detail=None):
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
         return
-    sections = []
+    failure_sections = []
     if failed:
-        sections.append("Gallery build failed. The preview check was incomplete. See the step log for details.")
+        failure_sections.append("Gallery build failed. The preview check was incomplete. See the step log for details.")
+        if failure_detail:
+            failure_sections.append("<pre>" + html.escape(failure_detail) + "</pre>")
+    sections = list(failure_sections)
     if warnings:
         sections.append("<pre>" + html.escape("\n".join(warnings)) + "</pre>")
     elif not failed:
         sections.append("No gallery warnings.")
-    result = "\n\n".join(sections)
+
+    def formatted_summary(parts):
+        return ("### Shader gallery preview check\n\n" + "\n\n".join(parts) + "\n\n").encode("utf-8")
+
     try:
-        with Path(summary_path).open("a", encoding="utf-8") as summary:
-            summary.write(f"### Shader gallery preview check\n\n{result}\n\n")
+        with Path(summary_path).open("ab") as summary:
+            remaining = STEP_SUMMARY_LIMIT - os.fstat(summary.fileno()).st_size
+            content = formatted_summary(sections)
+            if len(content) > remaining:
+                notice = "The full gallery report exceeds the GitHub Actions summary size limit. See the step log."
+                content = formatted_summary([*failure_sections, notice])
+                if len(content) > remaining:
+                    content = formatted_summary([*failure_sections[:1], notice])
+            if len(content) <= remaining:
+                summary.write(content)
+            else:
+                warn("Could not fit the gallery report notice in the GitHub Actions summary. See the step log.")
     except (OSError, UnicodeError) as error:
         warn(f"Could not write the GitHub Actions summary: {error}")
 
@@ -385,10 +444,11 @@ def unique_shader_ids(shader_ids, field, report_warning):
     return unique
 
 
-def read_gallery_index(path, *, report_warning=None):
+def read_gallery_index(root, *, report_warning=None):
+    path = Path("index.json")
     try:
-        index = read_json(path, object_pairs_hook=unique_object)
-    except ValueError as error:
+        index = read_json(root, path, object_pairs_hook=unique_object)
+    except (OSError, ValueError) as error:
         raise ValueError(f"{path.name}: {error}") from error
     if not isinstance(index, dict):
         raise ValueError(f"{path.name}: expected a JSON object")
@@ -449,12 +509,16 @@ def build(root, *, checker_artifact=None):
         warnings.append(message)
 
     failed = True
+    failure_detail = None
     try:
-        index = read_gallery_index(root / "index.json", report_warning=build_warning)
+        index = read_gallery_index(root, report_warning=build_warning)
         build_site(root, index, build_warning, checker_artifact)
         failed = False
+    except AssemblyError as error:
+        failure_detail = error.summary
+        raise
     finally:
-        write_warning_summary(warnings, failed=failed)
+        write_warning_summary(warnings, failed=failed, failure_detail=failure_detail)
 
 
 def replace_site(site, destination, report_warning):
@@ -496,6 +560,49 @@ def process_status(returncode):
         return f"terminated by signal {-returncode}"
 
 
+class AssemblyError(ValueError):
+    def __init__(self, shader_id, error):
+        message = f"Could not assemble shader {shader_id!r} ({process_status(error.returncode)})"
+        super().__init__(message)
+        stderr = (error.stderr or "").encode("utf-8")
+        excerpt = stderr[:CHECKER_SUMMARY_LIMIT].decode("utf-8", errors="ignore").rstrip()
+        self.summary = f"{message}\n{excerpt}" if excerpt else message
+        if len(stderr) > CHECKER_SUMMARY_LIMIT:
+            self.summary += "\n[Checker output truncated. See the step log.]"
+
+
+def copy_previews(root, indexed, destination, report_warning):
+    path = Path("gallery/previews")
+    copied = set()
+    orphans = set()
+    with ExitStack() as directory_context:
+        try:
+            directory = directory_context.enter_context(open_input_directory(root, path))
+            filenames = sorted(name for name in os.listdir(directory) if name.endswith(".webp"))
+        except FileNotFoundError:
+            return copied, orphans
+        except OSError as error:
+            report_warning(f"Skipping previews in {path}: {error}")
+            return copied, orphans
+
+        for name in filenames:
+            shader_id = Path(name).stem
+            with ExitStack() as file_context:
+                try:
+                    source = file_context.enter_context(open_regular_input(directory, name))
+                except OSError as error:
+                    report_warning(f"Skipping preview {str(path / name)!r}: {error}")
+                    continue
+
+                if shader_id in indexed:
+                    with (destination / name).open("wb") as target:
+                        shutil.copyfileobj(source, target)
+                    copied.add(shader_id)
+                else:
+                    orphans.add(shader_id)
+    return copied, orphans
+
+
 def build_site(root, index, build_warning, checker_artifact):
     revision = subprocess.check_output(
         ["git", "-C", str(root), "rev-parse", "HEAD"], text=True,
@@ -503,28 +610,31 @@ def build_site(root, index, build_warning, checker_artifact):
     gallery = root / "gallery"
     indexed = index["shaders"]
     try:
-        preview_times = read_preview_times(gallery, indexed, warn=build_warning)
+        preview_times = read_preview_times(root, indexed, warn=build_warning)
     except (OSError, ValueError) as error:
         build_warning(f"{error}. Skipping preview timestamp comparisons.")
         preview_times = None
     try:
-        provenance = read_provenance(gallery)
+        provenance = read_provenance(root)
     except (OSError, ValueError) as error:
         build_warning(f"Cannot read preview provenance: {error}")
         provenance = {}
-
-    preview_files = {
-        path.stem: path for path in (gallery / "previews").glob("*.webp") if path.is_file()
-    }
-    orphans = (set(preview_files) | set(provenance)) - set(indexed)
-    if orphans:
-        build_warning(f"Remove preview files or provenance for unindexed shaders: {format_keys(orphans)}.")
 
     destination = root / "dist/HolodeckShaders"
     destination.parent.mkdir(exist_ok=True)
 
     with tempfile.TemporaryDirectory(prefix=".gallery-", dir=destination.parent) as directory:
         scratch = Path(directory)
+        site = scratch / "site"
+        sources = site / "sources"
+        previews = site / "previews"
+        sources.mkdir(parents=True)
+        previews.mkdir()
+        copied_previews, orphans = copy_previews(root, set(indexed), previews, build_warning)
+        orphans.update(set(provenance) - set(indexed))
+        if orphans:
+            build_warning(f"Remove preview files or provenance for unindexed shaders: {format_keys(orphans)}.")
+
         bootstrap = [sys.executable, "-I", str(root / "tools/checker_bootstrap.py")]
         if checker_artifact is None:
             prepared = subprocess.check_output([*bootstrap, "prepare"], text=True)
@@ -542,38 +652,37 @@ def build_site(root, index, build_warning, checker_artifact):
                 f" ({process_status(error.returncode)})"
             ) from error
 
-        site = scratch / "site"
-        sources = site / "sources"
-        previews = site / "previews"
-        sources.mkdir(parents=True)
-        previews.mkdir()
         cards = []
         metadata_by_id = {}
 
         for shader_id in indexed:
             assembled = sources / f"{shader_id}.metal"
-            preview = preview_files.get(shader_id)
+            has_preview = shader_id in copied_previews
             metadata_path = Path("shaders") / shader_id / "metadata.json"
-            metadata = read_gallery_metadata(root, metadata_path, has_preview=preview is not None)
+            metadata = read_gallery_metadata(root, metadata_path, has_preview=has_preview)
             try:
-                subprocess.run(
+                result = subprocess.run(
                     [sys.executable, "-I", str(checker), "assemble", str(root), "shader", shader_id,
                      "--output", str(assembled)],
                     check=True,
+                    stderr=subprocess.PIPE,
+                    encoding="utf-8",
+                    errors="replace",
                 )
             except subprocess.CalledProcessError as error:
-                raise ValueError(
-                    f"Could not assemble shader {shader_id!r} ({process_status(error.returncode)})"
-                ) from error
-            if preview is not None:
-                published_preview = previews / preview.name
-                shutil.copyfile(preview, published_preview)
+                if error.stderr:
+                    sys.stderr.write(error.stderr)
+                raise AssemblyError(shader_id, error) from error
+            if result.stderr:
+                sys.stderr.write(result.stderr)
+            if has_preview:
+                published_preview = previews / f"{shader_id}.webp"
                 time = None if preview_times is None else preview_times.get(shader_id, DEFAULT_TIME)
                 issue = preview_issue(assembled, published_preview, provenance.get(shader_id), time)
                 if issue:
                     build_warning(f"{shader_id}: {issue}. Rerender the still.")
             metadata_by_id[shader_id] = metadata
-            cards.append(card(metadata, shader_id, preview is not None, revision))
+            cards.append(card(metadata, shader_id, has_preview, revision))
 
         if uncommitted_inputs(root, metadata_by_id):
             build_warning(f"Local shader inputs have uncommitted changes. Shader body links reference {revision}.")
@@ -598,7 +707,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     try:
         if args.command == "render":
-            render(root, read_gallery_index(root / "index.json"), args)
+            render(root, read_gallery_index(root), args)
         else:
             build(root, checker_artifact=args.checker_artifact)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

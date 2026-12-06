@@ -1,9 +1,12 @@
 import contextlib
+import importlib
 import io
 import json
 import os
 from pathlib import Path
 import runpy
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -126,22 +129,34 @@ class MarkupTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("GALLERY_PARITY_CHECKER_ARTIFACT"), "requires a prepared checker")
 class CheckerIDParityTests(unittest.TestCase):
     def test_gallery_id_rule_matches_the_pinned_checker(self):
-        artifact = os.environ["GALLERY_PARITY_CHECKER_ARTIFACT"]
-        subprocess.run([
-            sys.executable, "-I", str(ROOT / "tools/checker_bootstrap.py"),
-            "verify-artifact", "--artifact", artifact,
-        ], check=True)
-        with mock.patch.object(sys, "path", [artifact, *sys.path]):
-            from holodeck_shader_check.authoring import Authoring
+        package = "holodeck_shader_check"
 
-        checker = Authoring(ROOT)
+        def checker_modules():
+            return [name for name in sys.modules if name == package or name.startswith(f"{package}.")]
+
+        self.assertFalse(checker_modules(), "Checker modules are already loaded")
         samples = (
             "aurora", "7", "aurora-wave-2", "a" * 100, "a" * 101, "", None, 42, [],
             "Aurora", "aurora wave", "aurora_wave", "aurora--wave", "-aurora", "aurora-", "aurora\n", "élan",
         )
-        for shader_id in samples:
-            with self.subTest(shader_id=shader_id):
-                self.assertEqual(GALLERY["valid_id"](shader_id), checker.valid_id(shader_id))
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = Path(directory).resolve() / "checker.pyz"
+            shutil.copyfile(os.environ["GALLERY_PARITY_CHECKER_ARTIFACT"], artifact)
+            subprocess.run([
+                sys.executable, "-I", str(ROOT / "tools/checker_bootstrap.py"),
+                "verify-artifact", "--artifact", str(artifact),
+            ], check=True)
+            with mock.patch.object(sys, "path", [str(artifact), *sys.path]):
+                try:
+                    authoring = importlib.import_module(f"{package}.authoring")
+                    self.assertEqual(getattr(authoring.__loader__, "archive", None), str(artifact))
+                    checker = authoring.Authoring(ROOT)
+                    for shader_id in samples:
+                        with self.subTest(shader_id=shader_id):
+                            self.assertEqual(GALLERY["valid_id"](shader_id), checker.valid_id(shader_id))
+                finally:
+                    for name in checker_modules():
+                        del sys.modules[name]
 
 
 class BuildSummaryTests(unittest.TestCase):
@@ -256,16 +271,55 @@ class BuildSummaryTests(unittest.TestCase):
         def reject(command, *, check):
             raise subprocess.CalledProcessError(status, command)
 
-        for checker_artifact, origin, status in (
-            (None, "the prepared cache", 1), (self.artifact, "--checker-artifact", 2),
+        for checker_artifact, origin, status, message in (
+            (None, "the prepared cache", 1, "exit status 1"),
+            (self.artifact, "--checker-artifact", 2, "exit status 2"),
+            (self.artifact, "--checker-artifact", -signal.SIGKILL, "terminated by SIGKILL"),
+            (self.artifact, "--checker-artifact", -999, "terminated by signal 999"),
         ):
-            with self.subTest(origin=origin):
+            with self.subTest(origin=origin, status=status):
                 with self.assertRaises(ValueError) as caught:
                     self.run_build(checker_artifact=checker_artifact, run=reject)
                 self.assertIn(f"checker from {origin}: {self.artifact}", str(caught.exception))
-                self.assertIn(f"(exit status {status})", str(caught.exception))
+                self.assertIn(f"({message})", str(caught.exception))
                 self.assertIn("Gallery build failed", self.summary.read_text(encoding="utf-8"))
                 self.summary.unlink()
+
+    def test_assembly_failure_names_the_metadata_path(self):
+        def reject(command, *, check):
+            if command[3] == "assemble":
+                raise subprocess.CalledProcessError(1, command)
+
+        with self.assertRaisesRegex(
+            ValueError, r"Could not assemble shader 'aurora' \(metadata shaders/aurora/metadata\.json, exit status 1\)",
+        ):
+            self.run_build(run=reject)
+
+    def test_bad_metadata_after_assembly_keeps_the_previous_site(self):
+        previous_page = self.site / "index.html"
+        self.site.mkdir(parents=True)
+        previous_page.write_text("previous gallery", encoding="utf-8")
+        metadata = self.root / "shaders/aurora/metadata.json"
+        valid = json.loads(metadata.read_text(encoding="utf-8"))
+        samples = (
+            "{",
+            json.dumps({**valid, "name": 42}),
+            json.dumps({key: value for key, value in valid.items() if key != "colors"}),
+            json.dumps({key: value for key, value in valid.items() if key != "shared"}),
+            json.dumps({**valid, "shared": ["common", 42]}),
+        )
+        for contents in samples:
+            with self.subTest(contents=contents):
+                metadata.write_text(json.dumps(valid), encoding="utf-8")
+
+                def change_after_assembly(command, *, check):
+                    if command[3] == "assemble":
+                        Path(command[-1]).write_text("assembled Metal", encoding="utf-8")
+                        metadata.write_text(contents, encoding="utf-8")
+
+                with self.assertRaisesRegex(ValueError, r"shaders/aurora/metadata\.json:"):
+                    self.run_build(run=change_after_assembly)
+                self.assertEqual(previous_page.read_text(encoding="utf-8"), "previous gallery")
 
     def test_invalid_catalog_fields_keep_the_previous_site(self):
         previous_page = self.site / "index.html"
@@ -339,11 +393,50 @@ class BuildSummaryTests(unittest.TestCase):
                 self.index.write_text(json.dumps(catalog), encoding="utf-8")
                 self.assert_render_rejects_catalog(rf"index\.json: {field}: duplicate shader ID 'aurora'")
 
+    def test_render_dispatches_with_valid_catalog_and_selection(self):
+        main = GALLERY["main"]
+        render = mock.Mock()
+        fixture = {"__file__": str(self.root / "tools/shader_gallery.py"), "render": render}
+        with mock.patch.dict(main.__globals__, fixture):
+            with mock.patch.object(sys, "argv", ["shader_gallery.py", "render", "--shader", "aurora"]):
+                main()
+
+        render.assert_called_once_with(self.root.resolve(), self.catalog, mock.ANY)
+        self.assertEqual(render.call_args.args[2].shader, ["aurora"])
+
     def test_invalid_id_diagnostic_is_bounded(self):
         self.index.write_text(json.dumps({**self.catalog, "shaders": ["a" * 10_000]}), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, r"index\.json: shaders\[0\].*\.\.\.") as caught:
             self.run_build()
         self.assertLess(len(str(caught.exception)), 200)
+
+    def test_duplicate_key_diagnostic_is_bounded(self):
+        key = "x" * 10_000
+        self.index.write_text(f'{{"{key}": 0, "{key}": 1}}', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, r"index\.json: duplicate key .*\.{3}") as caught:
+            self.run_build()
+        self.assertLess(len(str(caught.exception)), 200)
+
+    def test_failed_backup_cleanup_warns_and_keeps_the_new_site(self):
+        previous_page = self.site / "index.html"
+        self.site.mkdir(parents=True)
+        previous_page.write_text("previous gallery", encoding="utf-8")
+        original_rmtree = shutil.rmtree
+
+        def rmtree(path, *args, **kwargs):
+            if Path(path).name.startswith(".gallery-backup-"):
+                raise OSError("backup cleanup blocked")
+            return original_rmtree(path, *args, **kwargs)
+
+        with mock.patch.object(shutil, "rmtree", rmtree):
+            self.run_build()
+
+        backup, = self.site.parent.glob(".gallery-backup-*")
+        self.assertEqual((backup / "index.html").read_text(encoding="utf-8"), "previous gallery")
+        self.assertIn('id="aurora"', previous_page.read_text(encoding="utf-8"))
+        summary = self.summary.read_text(encoding="utf-8")
+        self.assertIn(f"Could not remove previous gallery backup at {backup}: backup cleanup blocked", summary)
+        self.assertNotIn("Gallery build failed", summary)
 
     def test_failed_site_install_restores_or_retains_the_previous_site(self):
         original_replace = Path.replace

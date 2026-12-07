@@ -527,14 +527,17 @@ def publish_render(
         ]
         # Stills installed since provenance last matched them.
         unrecorded = []
+        in_flight = None
         try:
             for entry in changed:
                 _, path = entry
                 # Another render may have published on a replacement lock. Our snapshot is no longer safe to write.
                 require_current_render_lock(gallery, lock_descriptor)
                 try:
+                    in_flight = entry
                     replace_render_output(scratch / path.name, previews, path)
                 except OSError:
+                    in_flight = None
                     if unrecorded:
                         # Free the obsolete manifest's space. The cleanup callback reports a file left behind.
                         remove_staged_provenance(gallery, staged_manifest, report=False)
@@ -546,8 +549,19 @@ def publish_render(
                         unrecorded = []
                     raise
                 unrecorded.append(entry)
+                in_flight = None
             install_render_provenance(gallery, staged_manifest, lock_descriptor)
         except BaseException as error:
+            if in_flight is not None and in_flight not in unrecorded:
+                # An interruption can arrive after the rename consumes the staged file.
+                _, path = in_flight
+                try:
+                    (scratch / path.name).lstat()
+                except FileNotFoundError:
+                    unrecorded.append(in_flight)
+                except OSError:
+                    # Preserve the original error if the staged file cannot be checked.
+                    pass
             warn_unrecorded_stills(unrecorded, error)
             raise
 

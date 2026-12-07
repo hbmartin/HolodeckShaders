@@ -1441,38 +1441,50 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                     else:
                         self.assertRegex(
                             str(caught.exception),
-                            r"^gallery/\.render\.lock: lock file was removed\. Restore it from the checkout, then render again",
+                            r"^gallery/\.render\.lock: lock file was removed\. Wait for all gallery renders to exit, "
+                            r"restore it from the checkout, then render again$",
                         )
                         del original[self.lock]
                     self.assertEqual(self.gallery_snapshot(), original)
                 finally:
                     self.lock.touch(exist_ok=True)
 
-    def test_render_rejects_a_lock_file_replaced_while_waiting(self):
+    def test_render_rejects_a_lock_file_changed_while_waiting(self):
         original_flock = fcntl.flock
-        original = self.gallery_snapshot()
-        waits = []
+        for wait_to_change, replaced in ((1, False), (1, True), (2, True)):
+            with self.subTest(wait_to_change=wait_to_change, replaced=replaced):
+                original = self.gallery_snapshot()
+                waits = 0
 
-        def flock(descriptor, operation):
-            if operation == fcntl.LOCK_EX | fcntl.LOCK_NB:
-                raise BlockingIOError(errno.EWOULDBLOCK, "Resource temporarily unavailable")
-            if operation == fcntl.LOCK_EX:
-                waits.append(descriptor)
-                # The first wait is the probe before native work. Replace the file during the publication wait.
-                if len(waits) == 2:
-                    self.lock.unlink()
-                    self.lock.touch()
-            return original_flock(descriptor, operation)
+                def flock(descriptor, operation):
+                    nonlocal waits
+                    if operation == fcntl.LOCK_EX | fcntl.LOCK_NB:
+                        raise BlockingIOError(errno.EWOULDBLOCK, "Resource temporarily unavailable")
+                    if operation == fcntl.LOCK_EX:
+                        waits += 1
+                        if waits == wait_to_change:
+                            self.lock.unlink()
+                            if replaced:
+                                self.lock.touch()
+                    return original_flock(descriptor, operation)
 
-        with mock.patch.object(fcntl, "flock", flock):
-            with self.assertRaises(OSError) as caught:
-                self.run_render()
+                try:
+                    with mock.patch.object(fcntl, "flock", flock):
+                        change = "replaced" if replaced else "removed"
+                        with self.assertRaisesRegex(OSError, rf"^gallery/\.render\.lock: lock file was {change}"):
+                            self.run_render()
 
-        self.assertRegex(str(caught.exception), r"^gallery/\.render\.lock: lock file was replaced while this render")
-        self.assertNotIn("Restore it from the checkout", str(caught.exception))
-        self.assertEqual(len(waits), 2)
-        self.native.assert_called()
-        self.assertEqual(self.gallery_snapshot(), original)
+                    self.assertEqual(waits, wait_to_change)
+                    if wait_to_change == 1:
+                        self.native.assert_not_called()
+                    else:
+                        self.native.assert_called()
+                    if not replaced:
+                        del original[self.lock]
+                    self.assertEqual(self.gallery_snapshot(), original)
+                    self.assertFalse(self.temporary_outputs())
+                finally:
+                    self.lock.touch(exist_ok=True)
 
     WAIT_NOTICE = "Waiting for another gallery render to finish publishing (gallery/.render.lock)"
 
@@ -1578,22 +1590,96 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
 
                 self.assertRegex(str(caught.exception), replaced_error)
                 self.assertEqual(self.manifest.read_bytes(), original_provenance)
-                self.assertEqual(self.preview.read_bytes(), b"encoded still")
                 self.assertFalse(self.temporary_outputs())
-                if replace_after == "aurora.webp":
-                    # Waves and starfield were still pending, so they keep their stills.
-                    for shader_id in ("waves", "starfield"):
-                        still = self.preview.with_name(f"{shader_id}.webp")
+                installed = ["aurora"]
+                if replace_after == "starfield.webp":
+                    installed.extend(("waves", "starfield"))
+
+                for shader_id in self.index["shaders"]:
+                    still = self.preview.with_name(f"{shader_id}.webp")
+                    if shader_id in installed:
+                        self.assertEqual(still.read_bytes(), b"encoded still")
+                    else:
                         self.assertEqual(GALLERY["file_hash"](still), records[shader_id]["previewSha256"])
-                    self.assertTrue(any(
-                        message.startswith("Installed gallery/previews/aurora.webp but could not record them in "
-                                           "gallery/preview-provenance.json: gallery/.render.lock: lock file was replaced")
-                        for message in warnings
-                    ), warnings)
-                else:
-                    for shader_id in ("waves", "starfield"):
-                        self.assertEqual(self.preview.with_name(f"{shader_id}.webp").read_bytes(), b"encoded still")
-                    self.assertEqual(warnings, [])
+                names = ", ".join(f"gallery/previews/{shader_id}.webp" for shader_id in installed)
+                self.assertEqual(len(warnings), 1, warnings)
+                self.assertTrue(warnings[0].startswith(
+                    f"Installed {names} but could not record them in gallery/preview-provenance.json: "
+                    "gallery/.render.lock: lock file was replaced"
+                ), warnings)
+
+    def test_detected_lock_replacement_leaves_other_renders_provenance_intact(self):
+        self.index = {"shaders": ["aurora", "waves", "kaleidoscope"]}
+        self.manifest.write_text("{}", encoding="utf-8")
+        saved_lock = self.lock.with_name(".render.lock.original")
+        other_preview = self.preview.with_name("kaleidoscope.webp")
+        original_replace = os.replace
+        original_stat = os.stat
+        other_provenance = None
+        restored_lock = False
+        warnings = []
+
+        def replace(source, destination, **kwargs):
+            nonlocal other_provenance
+            original_replace(source, destination, **kwargs)
+            if destination == self.preview.name:
+                self.lock.rename(saved_lock)
+                self.lock.touch()
+                self.run_render(["kaleidoscope"])
+                other_provenance = self.manifest.read_bytes()
+                self.assertEqual(
+                    json.loads(other_provenance)["kaleidoscope"]["previewSha256"],
+                    GALLERY["file_hash"](other_preview),
+                )
+
+        def stat_entry(path, *, dir_fd=None, follow_symlinks=True):
+            nonlocal restored_lock
+            entry = original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+            if path == self.lock.name and other_provenance is not None and not restored_lock:
+                # The current check sees the replacement. The next check would see the restored inode.
+                original_replace(saved_lock, self.lock)
+                restored_lock = True
+            return entry
+
+        with mock.patch.object(os, "replace", replace), mock.patch.object(os, "stat", stat_entry):
+            with mock.patch.dict(self.render.__globals__, {"warn": warnings.append}):
+                with self.assertRaisesRegex(OSError, r"^gallery/\.render\.lock: lock file was replaced"):
+                    self.run_render(["aurora", "waves"])
+
+        self.assertTrue(restored_lock)
+        self.assertEqual(self.manifest.read_bytes(), other_provenance)
+        self.assertEqual(self.preview.read_bytes(), b"encoded still")
+        self.assertFalse(self.preview.with_name("waves.webp").exists())
+        self.assertFalse(self.temporary_outputs())
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertTrue(warnings[0].startswith(
+            "Installed gallery/previews/aurora.webp but could not record them in gallery/preview-provenance.json: "
+            "gallery/.render.lock: lock file was replaced"
+        ), warnings)
+
+    def test_failed_final_manifest_rename_names_installed_stills(self):
+        self.manifest.write_text("{}", encoding="utf-8")
+        original_provenance = self.manifest.read_bytes()
+        original_replace = os.replace
+        warnings = []
+
+        def replace(source, destination, **kwargs):
+            if destination == self.manifest.name:
+                raise OSError(errno.EIO, "I/O error", destination)
+            return original_replace(source, destination, **kwargs)
+
+        with mock.patch.object(os, "replace", replace):
+            with mock.patch.dict(self.render.__globals__, {"warn": warnings.append}):
+                with self.assertRaisesRegex(OSError, r"^gallery/preview-provenance\.json: .*I/O error"):
+                    self.run_render(["aurora"])
+
+        self.assertEqual(self.preview.read_bytes(), b"encoded still")
+        self.assertEqual(self.manifest.read_bytes(), original_provenance)
+        self.assertFalse(self.temporary_outputs())
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertTrue(warnings[0].startswith(
+            "Installed gallery/previews/aurora.webp but could not record them in gallery/preview-provenance.json:"
+        ), warnings)
 
     def test_render_rejects_a_missing_or_invalid_publication_lock_before_native_work(self):
         self.lock.unlink()
@@ -1612,7 +1698,10 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                         self.run_render()
 
                     if entry_type == "missing":
-                        self.assertIn("Restore it from the checkout", str(caught.exception))
+                        self.assertIn(
+                            "Wait for all gallery renders to exit, restore it from the checkout, then render again",
+                            str(caught.exception),
+                        )
                     self.native.assert_not_called()
                     self.assertEqual(self.gallery_snapshot(), original)
                 finally:

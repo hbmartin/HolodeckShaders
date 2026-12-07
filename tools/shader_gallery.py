@@ -36,6 +36,9 @@ CHECKER_TIMEOUT = 30
 PREVIEW_DIRECTORY = Path("gallery/previews")
 PROVENANCE_PATH = PREVIEW_DIRECTORY.parent / "preview-provenance.json"
 RENDER_LOCK_PATH = PREVIEW_DIRECTORY.parent / ".render.lock"
+RENDER_LOCK_RESTORE_INSTRUCTIONS = (
+    "Wait for all gallery renders to exit, restore it from the checkout, then render again"
+)
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DUPLICATE_TIMESTAMP = object()
 SHADER_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -219,7 +222,7 @@ def open_render_lock(gallery):
                 descriptor = os.open(RENDER_LOCK_PATH.name, flags | os.O_RDONLY, dir_fd=gallery)
     except FileNotFoundError as error:
         raise FileNotFoundError(
-            error.errno, "missing lock file. Restore it from the checkout after all gallery renders exit",
+            error.errno, f"missing lock file. {RENDER_LOCK_RESTORE_INSTRUCTIONS}",
             str(RENDER_LOCK_PATH),
         ) from error
     try:
@@ -251,15 +254,6 @@ def wait_for_render_lock(descriptor):
         fcntl.flock(descriptor, fcntl.LOCK_EX)
 
 
-def check_render_lock(descriptor):
-    # Probe the publication lock without holding it during native work. A busy lock does not show that
-    # this descriptor can take an exclusive lock, so wait for the other render to finish publishing.
-    if not try_render_lock(descriptor):
-        wait_for_render_lock(descriptor)
-    with file_io(RENDER_LOCK_PATH):
-        fcntl.flock(descriptor, fcntl.LOCK_UN)
-
-
 def require_current_render_lock(gallery, descriptor):
     # Another render that opens a replacement file would lock a different file and publish alongside this one.
     # A check cannot close the window before the next rename, so the lock file must stay in place during renders.
@@ -267,9 +261,7 @@ def require_current_render_lock(gallery, descriptor):
         try:
             current = os.stat(RENDER_LOCK_PATH.name, dir_fd=gallery, follow_symlinks=False)
         except FileNotFoundError:
-            raise OSError(
-                "lock file was removed. Restore it from the checkout, then render again after all gallery renders exit"
-            ) from None
+            raise OSError(f"lock file was removed. {RENDER_LOCK_RESTORE_INSTRUCTIONS}") from None
         if not os.path.samestat(current, os.fstat(descriptor)):
             raise OSError(
                 "lock file was replaced while this render was running. Render again after all gallery renders exit"
@@ -281,6 +273,13 @@ def acquire_render_lock(gallery, descriptor):
     if not try_render_lock(descriptor):
         wait_for_render_lock(descriptor)
     require_current_render_lock(gallery, descriptor)
+
+
+def check_render_lock(gallery, descriptor):
+    # Confirm the current lock file can be locked, then release it before native work.
+    acquire_render_lock(gallery, descriptor)
+    with file_io(RENDER_LOCK_PATH):
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
 
 
 def read_render_provenance(root, gallery, *, full_render, reported=None):
@@ -347,21 +346,26 @@ def install_render_provenance(gallery, staged, lock_descriptor):
         warn(f"Could not flush {PREVIEW_DIRECTORY.parent}/ to disk after installing {PROVENANCE_PATH}: {error}")
 
 
+def warn_unrecorded_stills(installed, error):
+    if installed:
+        names = ", ".join(str(path) for _, path in installed)
+        warn(
+            f"Installed {names} but could not record them in {PROVENANCE_PATH}: {error}. "
+            "Render the affected stills again after resolving the error."
+        )
+
+
 def record_installed_stills(gallery, lock_descriptor, cleanup, previous, staged_records, installed, pending):
     # Keep the refreshed records for installed and byte-identical stills.
     completed = dict(staged_records)
     for shader_id, _ in pending:
         del completed[shader_id]
     recorded = {**previous, **completed}
-    names = ", ".join(str(path) for _, path in installed)
     _, failed_path = pending[0]
     try:
         install_render_provenance(gallery, stage_render_provenance(gallery, cleanup, recorded), lock_descriptor)
     except OSError as error:
-        warn(
-            f"Installed {names} but could not record them in {PROVENANCE_PATH}: {error}. "
-            "Provenance no longer matches those stills. Render them again."
-        )
+        warn_unrecorded_stills(installed, error)
         return
 
     invalid = [str(path) for shader_id, path in pending if not valid_provenance_record(previous.get(shader_id))]
@@ -372,6 +376,7 @@ def record_installed_stills(gallery, lock_descriptor, cleanup, previous, staged_
         outcome += "Render it again." if len(invalid) == 1 else "Render them again."
         if len(invalid) < len(pending):
             outcome += " Previous records for the other pending new or changed stills were preserved."
+    names = ", ".join(str(path) for _, path in installed)
     warn(f"Recorded installed stills in {PROVENANCE_PATH}: {names}. {outcome}")
 
 
@@ -465,7 +470,7 @@ def render(root, index, args):
             check_render_device(scratch.stat().st_dev, gallery, previews)
             check_output_writable(gallery, PREVIEW_DIRECTORY.parent)
             lock_descriptor = outputs.enter_context(open_render_lock(gallery))
-            check_render_lock(lock_descriptor)
+            check_render_lock(gallery, lock_descriptor)
             # Identical stills need only read access.
             if previews is not None and not os.access(PREVIEW_DIRECTORY.name, os.W_OK, dir_fd=gallery):
                 warn(
@@ -514,6 +519,11 @@ def publish_render(
         for position, (_, path) in enumerate(changed):
             try:
                 require_current_render_lock(gallery, lock_descriptor)
+            except OSError as error:
+                # Another render may have published on a replacement lock. Our snapshot is no longer safe to write.
+                warn_unrecorded_stills(changed[:position], error)
+                raise
+            try:
                 replace_render_output(scratch / path.name, previews, path)
             except OSError:
                 if position:
@@ -524,7 +534,11 @@ def publish_render(
                         changed[:position], changed[position:],
                     )
                 raise
-        install_render_provenance(gallery, staged_manifest, lock_descriptor)
+        try:
+            install_render_provenance(gallery, staged_manifest, lock_descriptor)
+        except OSError as error:
+            warn_unrecorded_stills(changed, error)
+            raise
 
 
 def stage_render(root, shader_ids, preview_times, provenance, scratch):

@@ -1359,13 +1359,21 @@ if shader_id == "aurora":
 render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[shader_id]))
 """
 
+    def git_environment(self):
+        # A git hook exports variables such as GIT_DIR and GIT_INDEX_FILE that would redirect git to another repository.
+        environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        return dict(environment, LC_ALL="C", GIT_CEILING_DIRECTORIES=str(self.root.parent))
+
     def test_git_cleanup_cannot_split_active_publication_locks(self):
         self.manifest.write_text("{}", encoding="utf-8")
         shutil.copyfile(ROOT / ".gitignore", self.root / ".gitignore")
         shutil.copyfile(ROOT / "gallery/.render.lock", self.lock)
         lock_info = self.lock.stat()
+        git_environment = self.git_environment()
         for args in (["init", "-q"], ["-c", "core.excludesFile=/dev/null", "add", "--", "gallery/.render.lock"]):
-            self.run_process(["git", *args], cwd=self.root, check=True, capture_output=True, timeout=10)
+            self.run_process(
+                ["git", *args], cwd=self.root, env=git_environment, check=True, capture_output=True, timeout=10,
+            )
 
         with contextlib.ExitStack() as processes:
             def start(shader_id):
@@ -1383,7 +1391,7 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
 
             self.run_process(
                 ["git", "clean", "-fx", "--", "gallery/.render.lock"],
-                cwd=self.root, check=True, capture_output=True, timeout=10,
+                cwd=self.root, env=git_environment, check=True, capture_output=True, timeout=10,
             )
             self.assertTrue(os.path.samestat(self.lock.stat(), lock_info))
 
@@ -1424,10 +1432,17 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                         changed = True
 
                 try:
-                    with self.assertRaisesRegex(OSError, r"gallery/\.render\.lock: lock file was removed or replaced"):
+                    with self.assertRaises(OSError) as caught:
                         self.run_render(during_native=change_lock)
 
-                    if not replaced:
+                    if replaced:
+                        self.assertRegex(str(caught.exception), r"^gallery/\.render\.lock: lock file was replaced while")
+                        self.assertNotIn("Restore it from the checkout", str(caught.exception))
+                    else:
+                        self.assertRegex(
+                            str(caught.exception),
+                            r"^gallery/\.render\.lock: lock file was removed\. Restore it from the checkout, then render again",
+                        )
                         del original[self.lock]
                     self.assertEqual(self.gallery_snapshot(), original)
                 finally:
@@ -1436,42 +1451,149 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
     def test_render_rejects_a_lock_file_replaced_while_waiting(self):
         original_flock = fcntl.flock
         original = self.gallery_snapshot()
+        waits = []
 
         def flock(descriptor, operation):
             if operation == fcntl.LOCK_EX | fcntl.LOCK_NB:
                 raise BlockingIOError(errno.EWOULDBLOCK, "Resource temporarily unavailable")
             if operation == fcntl.LOCK_EX:
-                self.lock.unlink()
-                self.lock.touch()
+                waits.append(descriptor)
+                # The first wait is the probe before native work. Replace the file during the publication wait.
+                if len(waits) == 2:
+                    self.lock.unlink()
+                    self.lock.touch()
             return original_flock(descriptor, operation)
 
         with mock.patch.object(fcntl, "flock", flock):
-            with self.assertRaisesRegex(OSError, r"gallery/\.render\.lock: lock file was removed or replaced"):
+            with self.assertRaises(OSError) as caught:
                 self.run_render()
 
+        self.assertRegex(str(caught.exception), r"^gallery/\.render\.lock: lock file was replaced while this render")
+        self.assertNotIn("Restore it from the checkout", str(caught.exception))
+        self.assertEqual(len(waits), 2)
+        self.native.assert_called()
         self.assertEqual(self.gallery_snapshot(), original)
 
+    WAIT_NOTICE = "Waiting for another gallery render to finish publishing (gallery/.render.lock)"
+
     def test_render_reports_waiting_for_another_publication(self):
-        notice = "Waiting for another gallery render to finish publishing (gallery/.render.lock)"
         self.run_render()
-        self.assertNotIn(notice, self.stdout.getvalue())
+        self.assertNotIn(self.WAIT_NOTICE, self.stdout.getvalue())
 
         original_flock = fcntl.flock
-        attempts = []
         nonblocking = fcntl.LOCK_EX | fcntl.LOCK_NB
+        # Some filesystems report a held lock as EACCES rather than EWOULDBLOCK.
+        for code in (errno.EWOULDBLOCK, errno.EACCES):
+            with self.subTest(errno=errno.errorcode[code]):
+                attempts = []
+
+                def flock(descriptor, operation):
+                    attempts.append(operation)
+                    if operation == nonblocking:
+                        raise OSError(code, os.strerror(code))
+                    return original_flock(descriptor, operation)
+
+                with mock.patch.object(fcntl, "flock", flock):
+                    self.run_render()
+
+                # Render waits once before native work to confirm the lock works, and once to publish.
+                self.assertEqual(self.stdout.getvalue().count(self.WAIT_NOTICE), 2)
+                self.assertEqual(attempts, [nonblocking, fcntl.LOCK_EX, fcntl.LOCK_UN, nonblocking, fcntl.LOCK_EX])
+                self.assert_provenance_rebuilt()
+
+    def test_busy_probe_confirms_a_read_only_descriptor_can_lock_before_native_work(self):
+        original = self.gallery_snapshot()
+        original_open = os.open
+        original_flock = fcntl.flock
+        nonblocking = fcntl.LOCK_EX | fcntl.LOCK_NB
+        attempts = []
+
+        def open_entry(path, flags, *args, **kwargs):
+            if path == self.lock.name and flags & os.O_ACCMODE == os.O_RDWR:
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            return original_open(path, flags, *args, **kwargs)
 
         def flock(descriptor, operation):
+            # This filesystem reports a held lock before it rejects a read-only descriptor.
             attempts.append(operation)
             if operation == nonblocking:
                 raise BlockingIOError(errno.EWOULDBLOCK, "Resource temporarily unavailable")
+            if operation & fcntl.LOCK_EX and fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY:
+                raise OSError(errno.EBADF, "Exclusive locking requires a write-capable descriptor")
             return original_flock(descriptor, operation)
 
-        with mock.patch.object(fcntl, "flock", flock):
-            self.run_render()
+        with mock.patch.object(os, "open", open_entry), mock.patch.object(fcntl, "flock", flock):
+            with self.assertRaises(OSError) as caught:
+                self.run_render()
 
-        self.assertEqual(self.stdout.getvalue().count(notice), 1)
-        self.assertEqual(attempts, [nonblocking, nonblocking, fcntl.LOCK_EX])
-        self.assert_provenance_rebuilt()
+        self.assertEqual(caught.exception.errno, errno.EBADF)
+        self.assertEqual(caught.exception.filename, "gallery/.render.lock")
+        self.assertEqual(attempts, [nonblocking, fcntl.LOCK_EX])
+        self.assertEqual(self.stdout.getvalue().count(self.WAIT_NOTICE), 1)
+        self.native.assert_not_called()
+        self.assertEqual(self.gallery_snapshot(), original)
+
+    def test_wait_notice_output_errors_are_not_reported_as_lock_errors(self):
+        original_flock = fcntl.flock
+        original_print = print
+
+        def flock(descriptor, operation):
+            if operation == fcntl.LOCK_EX | fcntl.LOCK_NB:
+                raise BlockingIOError(errno.EWOULDBLOCK, "Resource temporarily unavailable")
+            return original_flock(descriptor, operation)
+
+        def closed_pipe_print(*args, **kwargs):
+            if args and str(args[0]).startswith("Waiting for another gallery render"):
+                raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+            return original_print(*args, **kwargs)
+
+        with mock.patch.object(fcntl, "flock", flock):
+            with mock.patch.dict(self.render.__globals__, {"print": closed_pipe_print}):
+                with self.assertRaises(BrokenPipeError) as caught:
+                    self.run_render()
+
+        self.assertIsNone(caught.exception.filename)
+        self.native.assert_not_called()
+
+    def test_render_stops_publishing_when_the_lock_file_is_replaced(self):
+        replaced_error = r"^gallery/\.render\.lock: lock file was replaced while this render was running"
+        for replace_after in ("aurora.webp", "starfield.webp"):
+            with self.subTest(replace_after=replace_after):
+                records = self.prepare_partial_install()
+                original_provenance = self.manifest.read_bytes()
+                original_replace = os.replace
+                warnings = []
+
+                def replace(source, destination, **kwargs):
+                    result = original_replace(source, destination, **kwargs)
+                    if destination == replace_after:
+                        self.lock.unlink()
+                        self.lock.touch()
+                    return result
+
+                with mock.patch.object(os, "replace", replace):
+                    with mock.patch.dict(self.render.__globals__, {"warn": warnings.append}):
+                        with self.assertRaises(OSError) as caught:
+                            self.run_render()
+
+                self.assertRegex(str(caught.exception), replaced_error)
+                self.assertEqual(self.manifest.read_bytes(), original_provenance)
+                self.assertEqual(self.preview.read_bytes(), b"encoded still")
+                self.assertFalse(self.temporary_outputs())
+                if replace_after == "aurora.webp":
+                    # Waves and starfield were still pending, so they keep their stills.
+                    for shader_id in ("waves", "starfield"):
+                        still = self.preview.with_name(f"{shader_id}.webp")
+                        self.assertEqual(GALLERY["file_hash"](still), records[shader_id]["previewSha256"])
+                    self.assertTrue(any(
+                        message.startswith("Installed gallery/previews/aurora.webp but could not record them in "
+                                           "gallery/preview-provenance.json: gallery/.render.lock: lock file was replaced")
+                        for message in warnings
+                    ), warnings)
+                else:
+                    for shader_id in ("waves", "starfield"):
+                        self.assertEqual(self.preview.with_name(f"{shader_id}.webp").read_bytes(), b"encoded still")
+                    self.assertEqual(warnings, [])
 
     def test_render_rejects_a_missing_or_invalid_publication_lock_before_native_work(self):
         self.lock.unlink()

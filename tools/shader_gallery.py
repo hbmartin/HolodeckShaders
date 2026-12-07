@@ -209,43 +209,91 @@ def open_render_previews(gallery, *, missing_ok=False):
 
 
 @contextmanager
-def lock_render_publication(gallery):
-    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+def open_render_lock(gallery):
+    # flock needs only read access, so a lock file that another account created still works.
+    flags = os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
     with file_io(RENDER_LOCK_PATH):
         descriptor = os.open(RENDER_LOCK_PATH.name, flags, 0o666, dir_fd=gallery)
     try:
         with file_io(RENDER_LOCK_PATH):
             if not stat.S_ISREG(os.fstat(descriptor).st_mode):
                 raise OSError("expected a regular file")
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-        yield
+        yield descriptor
     finally:
         os.close(descriptor)
 
 
-def read_render_provenance(root, gallery, *, full_render, warn_rebuild=True):
+def try_render_lock(descriptor, operation):
+    try:
+        fcntl.flock(descriptor, operation | fcntl.LOCK_NB)
+    except OSError as error:
+        if error.errno not in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES):
+            raise
+        return False
+    return True
+
+
+def check_render_lock(gallery):
+    # Report a lock that cannot work before native work. A busy lock shows that locking works.
+    with open_render_lock(gallery) as descriptor, file_io(RENDER_LOCK_PATH):
+        try_render_lock(descriptor, fcntl.LOCK_SH)
+
+
+def holds_current_render_lock(gallery, descriptor):
+    # The lock file may have been removed or replaced while another render held it.
+    try:
+        current = os.stat(RENDER_LOCK_PATH.name, dir_fd=gallery, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return os.path.samestat(current, os.fstat(descriptor))
+
+
+@contextmanager
+def lock_render_publication(gallery):
+    waiting = False
+    while True:
+        with open_render_lock(gallery) as descriptor:
+            with file_io(RENDER_LOCK_PATH):
+                if not try_render_lock(descriptor, fcntl.LOCK_EX):
+                    if not waiting:
+                        print(f"Waiting for another gallery render to finish publishing ({RENDER_LOCK_PATH})", flush=True)
+                        waiting = True
+                    fcntl.flock(descriptor, fcntl.LOCK_EX)
+                locked = holds_current_render_lock(gallery, descriptor)
+            if locked:
+                yield
+                return
+
+
+def read_render_provenance(root, gallery, *, full_render, reported=None):
+    """Return the provenance records and, for a full render, why they must be rebuilt.
+
+    Warn about that reason unless it matches the reason already reported.
+    """
     try:
         if output_is_link(gallery, PROVENANCE_PATH):
             raise ValueError(f"{PROVENANCE_PATH}: provenance is a symlink")
-        return read_provenance(root, parent_fd=gallery)
+        return read_provenance(root, parent_fd=gallery), None
     except ValueError as error:
         if not full_render:
             raise ValueError(
                 f"{error}. Rebuild preview provenance with a full render. "
                 "Omit --shader or list every indexed ID with repeated --shader flags."
             ) from error
-        if warn_rebuild:
-            warn(f"{error}. Rebuilding preview provenance with a full render.")
-        return {}
+        issue = str(error)
+        if issue != reported:
+            warn(f"{issue}. Rebuilding preview provenance with a full render.")
+        return {}, issue
 
 
-def remove_staged_provenance(gallery, name):
+def remove_staged_provenance(gallery, name, *, report=True):
     try:
         os.unlink(name, dir_fd=gallery)
     except FileNotFoundError:
         pass
     except OSError as error:
-        warn(f"Could not remove temporary provenance file {PROVENANCE_PATH.with_name(name)}: {error}")
+        if report:
+            warn(f"Could not remove temporary provenance file {PROVENANCE_PATH.with_name(name)}: {error}")
 
 
 def reserve_render_provenance(gallery, cleanup):
@@ -295,11 +343,19 @@ def record_installed_stills(gallery, cleanup, previous, staged_records, installe
             f"Installed {names} but could not record them in {PROVENANCE_PATH}: {error}. "
             "Provenance no longer matches those stills. Render them again."
         )
+        return
+
+    missing = [str(path) for shader_id, path in pending if shader_id not in previous]
+    if not missing:
+        outcome = f"Previous records for {failed_path} and later pending new or changed stills were preserved."
     else:
-        warn(
-            f"Recorded installed stills in {PROVENANCE_PATH}: {names}. "
-            f"Any previous records for {failed_path} and later pending new or changed stills were preserved."
-        )
+        if len(missing) == 1:
+            outcome = f"{missing[0]} has no provenance record. Render it again."
+        else:
+            outcome = f"{', '.join(missing)} have no provenance records. Render them again."
+        if len(missing) < len(pending):
+            outcome += " Previous records for the other pending new or changed stills were preserved."
+    warn(f"Recorded installed stills in {PROVENANCE_PATH}: {names}. {outcome}")
 
 
 def check_output_writable(directory, path):
@@ -385,12 +441,13 @@ def render(root, index, args):
             if previews is not None:
                 for path in preview_paths.values():
                     output_is_link(previews, path)
-            read_render_provenance(root, gallery, full_render=full_render, warn_rebuild=False)
+            _, provenance_issue = read_render_provenance(root, gallery, full_render=full_render)
             cache = root / ".cache/gallery"
             cache.mkdir(parents=True, exist_ok=True)
             scratch = Path(outputs.enter_context(tempfile.TemporaryDirectory(dir=cache)))
             check_render_device(scratch.stat().st_dev, gallery, previews)
             check_output_writable(gallery, PREVIEW_DIRECTORY.parent)
+            check_render_lock(gallery)
             # Identical stills need only read access.
             if previews is not None and not os.access(PREVIEW_DIRECTORY.name, os.W_OK, dir_fd=gallery):
                 warn(
@@ -399,15 +456,20 @@ def render(root, index, args):
                 )
         staged_records = {}
         stage_render(root, shader_ids, preview_times, staged_records, scratch)
-        publish_render(root, gallery, scratch, preview_paths, staged_records, full_render=full_render)
+        publish_render(
+            root, gallery, scratch, preview_paths, staged_records,
+            full_render=full_render, provenance_issue=provenance_issue,
+        )
 
     print(f"Rendered {len(shader_ids)} gallery stills in {root / PREVIEW_DIRECTORY}")
 
 
-def publish_render(root, gallery, scratch, preview_paths, staged_records, *, full_render):
+def publish_render(root, gallery, scratch, preview_paths, staged_records, *, full_render, provenance_issue=None):
     with lock_render_publication(gallery), ExitStack() as outputs:
         # Another render may have published while this one was staging.
-        previous = read_render_provenance(root, gallery, full_render=full_render)
+        previous, _ = read_render_provenance(
+            root, gallery, full_render=full_render, reported=provenance_issue,
+        )
         previews = outputs.enter_context(open_render_previews(gallery, missing_ok=True))
         scratch_device = scratch.stat().st_dev
         check_render_device(scratch_device, gallery, previews)
@@ -432,7 +494,8 @@ def publish_render(root, gallery, scratch, preview_paths, staged_records, *, ful
                 replace_render_output(scratch / path.name, previews, path)
             except OSError:
                 if position:
-                    remove_staged_provenance(gallery, staged_manifest)
+                    # Free the obsolete manifest's space. The cleanup callback reports a file left behind.
+                    remove_staged_provenance(gallery, staged_manifest, report=False)
                     record_installed_stills(
                         gallery, outputs, previous, staged_records, changed[:position], changed[position:],
                     )

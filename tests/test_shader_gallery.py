@@ -890,6 +890,9 @@ class RenderRecoveryTests(unittest.TestCase):
         self.preview.write_bytes(b"old still")
         self.index = {"shaders": ["aurora", "waves"]}
         self.render = GALLERY["render"]
+        # Render holds stop signals while publishing and must unblock them on every exit.
+        signal_mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+        self.addCleanup(lambda: self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []), signal_mask))
 
     def run_render(self, selected=None, *, omit_source=False, during_native=None):
         def fake_run(command, *, check):
@@ -1672,11 +1675,12 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 raise OSError(errno.EIO, "I/O error", destination)
             return original_replace(source, destination, **kwargs)
 
-        for provenance, selected in (("{}", ["aurora"]), ("{", None)):
-            with self.subTest(provenance=provenance):
+        # A seeded waves still is byte-identical, so only aurora is installed and waves keeps its inode on rerun.
+        for provenance, selected, seed_waves in (("{}", ["aurora"], False), ("{", None, True), ("{", None, False)):
+            with self.subTest(provenance=provenance, seed_waves=seed_waves):
                 self.preview.write_bytes(b"old still")
                 waves.unlink(missing_ok=True)
-                if selected is None:
+                if seed_waves:
                     waves.write_bytes(b"encoded still")
                     waves_inode = waves.stat().st_ino
                 self.manifest.write_text(provenance, encoding="utf-8")
@@ -1687,19 +1691,24 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                         with self.assertRaisesRegex(OSError, r"^gallery/preview-provenance\.json: .*I/O error"):
                             self.run_render(selected)
 
-                self.assertEqual(self.preview.read_bytes(), b"encoded still")
+                installed = [self.preview]
+                if selected is None and not seed_waves:
+                    installed.append(waves)
+                for still in installed:
+                    self.assertEqual(still.read_bytes(), b"encoded still")
                 self.assertEqual(self.manifest.read_text(encoding="utf-8"), provenance)
                 self.assertFalse(self.temporary_outputs())
                 unrecorded = [message for message in warnings if message.startswith("Installed ")]
                 self.assertEqual(len(unrecorded), 1, warnings)
+                names = ", ".join(str(still.relative_to(self.root)) for still in installed)
                 self.assertTrue(unrecorded[0].startswith(
-                    "Installed gallery/previews/aurora.webp but could not record them in gallery/preview-provenance.json:"
+                    f"Installed {names} but could not record them in gallery/preview-provenance.json:"
                 ), warnings)
                 self.assertTrue(
                     unrecorded[0].endswith("Run the same render again after resolving the error."), warnings,
                 )
 
-                if selected is None:
+                if seed_waves:
                     with self.assertRaisesRegex(ValueError, "Rebuild preview provenance with a full render"):
                         self.run_render(["aurora"])
                     self.native.assert_not_called()
@@ -1707,17 +1716,15 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                     self.assert_provenance_rebuilt()
                     self.assertEqual(waves.stat().st_ino, waves_inode)
 
-    def test_interrupted_install_names_installed_stills(self):
+    def test_interruption_raised_during_install_names_installed_stills(self):
+        # Stop signals wait for publication, so this covers an interruption raised in place of a rename.
         original_replace = os.replace
-        for interrupt_at, rename_completed, installed in (
-            ("aurora.webp", False, ()),
-            ("aurora.webp", True, ("aurora",)),
-            ("waves.webp", False, ("aurora",)),
-            ("waves.webp", True, ("aurora", "waves")),
-            ("preview-provenance.json", False, ("aurora", "waves", "starfield")),
-            ("preview-provenance.json", True, ("aurora", "waves", "starfield")),
+        for interrupt_at, installed in (
+            ("aurora.webp", ()),
+            ("waves.webp", ("aurora",)),
+            ("preview-provenance.json", ("aurora", "waves", "starfield")),
         ):
-            with self.subTest(interrupt_at=interrupt_at, rename_completed=rename_completed):
+            with self.subTest(interrupt_at=interrupt_at):
                 self.prepare_partial_install()
                 original_provenance = self.manifest.read_bytes()
                 expected_previews = {path.name: path.read_bytes() for path in self.preview.parent.glob("*.webp")}
@@ -1725,10 +1732,9 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 warnings = []
 
                 def replace(source, destination, **kwargs):
-                    if destination != interrupt_at or rename_completed:
-                        original_replace(source, destination, **kwargs)
                     if destination == interrupt_at:
                         raise KeyboardInterrupt
+                    return original_replace(source, destination, **kwargs)
 
                 with mock.patch.object(os, "replace", replace):
                     with mock.patch.dict(self.render.__globals__, {"warn": warnings.append}):
@@ -1738,10 +1744,7 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 self.assertEqual(
                     {path.name: path.read_bytes() for path in self.preview.parent.glob("*.webp")}, expected_previews,
                 )
-                if rename_completed and interrupt_at == self.manifest.name:
-                    self.assert_provenance_rebuilt()
-                else:
-                    self.assertEqual(self.manifest.read_bytes(), original_provenance)
+                self.assertEqual(self.manifest.read_bytes(), original_provenance)
                 self.assertFalse(self.temporary_outputs())
                 if installed:
                     names = ", ".join(f"gallery/previews/{shader_id}.webp" for shader_id in installed)
@@ -1753,6 +1756,117 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                     self.assertEqual(warnings, [])
                 probe = self.probe_lock()
                 self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    STOP_NOTICE = "Finished installing gallery stills and gallery/preview-provenance.json before handling the stop signal"
+
+    @contextlib.contextmanager
+    def interrupting_handler(self, signum, events):
+        """Log signum and raise KeyboardInterrupt, whatever handler the test runner installed."""
+        def handler(received, frame):
+            events.append(signal.Signals(received).name)
+            raise KeyboardInterrupt
+
+        previous = signal.signal(signum, handler)
+        try:
+            yield
+        finally:
+            signal.signal(signum, previous)
+
+    def test_stop_signals_wait_for_publication(self):
+        original_replace = os.replace
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=signum.name):
+                self.prepare_partial_install()
+                events = []
+                warnings = []
+
+                def replace(source, destination, **kwargs):
+                    original_replace(source, destination, **kwargs)
+                    events.append(destination)
+                    if destination == self.preview.name:
+                        signal.raise_signal(signum)
+
+                with self.interrupting_handler(signum, events), mock.patch.object(os, "replace", replace):
+                    with mock.patch.dict(self.render.__globals__, {"warn": warnings.append}):
+                        with self.assertRaises(KeyboardInterrupt):
+                            self.run_render()
+
+                self.assertEqual(
+                    events, ["aurora.webp", "waves.webp", "starfield.webp", self.manifest.name, signum.name],
+                )
+                self.assert_provenance_rebuilt()
+                self.assertEqual(warnings, [])
+                self.assertIn(self.STOP_NOTICE, self.stdout.getvalue())
+                self.assertFalse(self.temporary_outputs())
+                probe = self.probe_lock()
+                self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    def test_stop_signals_are_not_held_outside_publication(self):
+        original = self.gallery_snapshot()
+        events = []
+
+        with self.interrupting_handler(signal.SIGINT, events):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_render(during_native=lambda: signal.raise_signal(signal.SIGINT))
+
+        self.assertEqual(events, ["SIGINT"])
+        self.native.assert_called_once()
+        self.assertNotIn(self.STOP_NOTICE, self.stdout.getvalue())
+        self.assertEqual(self.gallery_snapshot(), original)
+
+    def test_rename_reporting_an_error_after_taking_effect_continues(self):
+        original_replace = os.replace
+        for name, path in (
+            ("aurora.webp", "gallery/previews/aurora.webp"),
+            ("preview-provenance.json", "gallery/preview-provenance.json"),
+        ):
+            with self.subTest(destination=name):
+                self.prepare_partial_install()
+                warnings = []
+
+                def replace(source, destination, **kwargs):
+                    original_replace(source, destination, **kwargs)
+                    if destination == name:
+                        # A retried network request finds the staged file already moved.
+                        raise FileNotFoundError(errno.ENOENT, "No such file or directory", source)
+
+                with mock.patch.object(os, "replace", replace):
+                    with mock.patch.dict(self.render.__globals__, {"warn": warnings.append}):
+                        self.run_render()
+
+                self.assert_provenance_rebuilt()
+                self.assertFalse(self.temporary_outputs())
+                self.assertEqual(len(warnings), 1, warnings)
+                self.assertTrue(
+                    warnings[0].startswith(f"{path}: rename reported an error after it took effect: "), warnings,
+                )
+
+    def test_rename_error_is_raised_when_the_destination_cannot_be_checked(self):
+        self.prepare_partial_install()
+        original_provenance = self.manifest.read_bytes()
+        original_replace = os.replace
+        original_stat = os.stat
+        failed = False
+
+        def replace(source, destination, **kwargs):
+            nonlocal failed
+            original_replace(source, destination, **kwargs)
+            if destination == self.preview.name:
+                failed = True
+                raise FileNotFoundError(errno.ENOENT, "No such file or directory", source)
+
+        def stat_entry(path, *, dir_fd=None, follow_symlinks=True):
+            if failed and path == self.preview.name and dir_fd is not None:
+                raise OSError(errno.EIO, "I/O error", path)
+            return original_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+
+        with mock.patch.object(os, "replace", replace), mock.patch.object(os, "stat", stat_entry):
+            with self.assertRaisesRegex(OSError, r"^gallery/previews/aurora\.webp: .*No such file or directory"):
+                self.run_render()
+
+        self.assertTrue(failed)
+        self.assertEqual(self.manifest.read_bytes(), original_provenance)
+        self.assertFalse(self.temporary_outputs())
 
     def test_render_rejects_a_missing_or_invalid_publication_lock_before_native_work(self):
         self.lock.unlink()

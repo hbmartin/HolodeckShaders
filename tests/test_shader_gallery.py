@@ -11,6 +11,7 @@ import runpy
 import select
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -770,7 +771,7 @@ sys.exit(1)
             with mock.patch.object(sys, "argv", ["shader_gallery.py", "render", "--shader", "aurora"]):
                 main()
 
-        render.assert_called_once_with(self.root.resolve(), self.catalog, mock.ANY)
+        render.assert_called_once_with(self.root.resolve(), self.catalog, mock.ANY, cli=True)
         self.assertEqual(render.call_args.args[2].shader, ["aurora"])
 
     def test_invalid_id_diagnostic_is_bounded(self):
@@ -890,11 +891,14 @@ class RenderRecoveryTests(unittest.TestCase):
         self.preview.write_bytes(b"old still")
         self.index = {"shaders": ["aurora", "waves"]}
         self.render = GALLERY["render"]
-        # Render holds stop signals while publishing and must unblock them on every exit.
+        # Render restores the original handlers on every exit.
+        stop_signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        handlers = [signal.getsignal(signum) for signum in stop_signals]
+        self.addCleanup(lambda: self.assertEqual([signal.getsignal(signum) for signum in stop_signals], handlers))
         signal_mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
         self.addCleanup(lambda: self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []), signal_mask))
 
-    def run_render(self, selected=None, *, omit_source=False, during_native=None):
+    def run_render(self, selected=None, *, omit_source=False, during_native=None, stderr=None):
         def fake_run(command, *, check):
             if during_native is not None:
                 during_native()
@@ -909,9 +913,11 @@ class RenderRecoveryTests(unittest.TestCase):
 
         self.native = mock.Mock(side_effect=fake_run)
         stdout = self.stdout = io.StringIO()
+        if stderr is None:
+            stderr = io.StringIO()
         with mock.patch.object(GALLERY["shutil"], "which", side_effect=lambda name: f"/test/{name}"):
             with mock.patch.object(GALLERY["subprocess"], "run", self.native):
-                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(io.StringIO()):
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
                     self.render(self.root, self.index, SimpleNamespace(shader=selected))
 
     @contextlib.contextmanager
@@ -1757,8 +1763,6 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 probe = self.probe_lock()
                 self.assertEqual(probe.returncode, 0, probe.stderr)
 
-    STOP_NOTICE = "Finished installing gallery stills and gallery/preview-provenance.json before handling the stop signal"
-
     @contextlib.contextmanager
     def interrupting_handler(self, signum, events):
         """Log signum and raise KeyboardInterrupt, whatever handler the test runner installed."""
@@ -1768,7 +1772,7 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
 
         previous = signal.signal(signum, handler)
         try:
-            yield
+            yield handler
         finally:
             signal.signal(signum, previous)
 
@@ -1786,17 +1790,18 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                     if destination == self.preview.name:
                         signal.raise_signal(signum)
 
-                with self.interrupting_handler(signum, events), mock.patch.object(os, "replace", replace):
+                with self.interrupting_handler(signum, events) as handler, mock.patch.object(os, "replace", replace):
                     with mock.patch.dict(self.render.__globals__, {"warn": warnings.append}):
                         with self.assertRaises(KeyboardInterrupt):
                             self.run_render()
+                    self.assertIs(signal.getsignal(signum), handler)
 
                 self.assertEqual(
                     events, ["aurora.webp", "waves.webp", "starfield.webp", self.manifest.name, signum.name],
                 )
                 self.assert_provenance_rebuilt()
                 self.assertEqual(warnings, [])
-                self.assertIn(self.STOP_NOTICE, self.stdout.getvalue())
+                self.assertNotIn("Rendered ", self.stdout.getvalue())
                 self.assertFalse(self.temporary_outputs())
                 probe = self.probe_lock()
                 self.assertEqual(probe.returncode, 0, probe.stderr)
@@ -1811,7 +1816,211 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
 
         self.assertEqual(events, ["SIGINT"])
         self.native.assert_called_once()
-        self.assertNotIn(self.STOP_NOTICE, self.stdout.getvalue())
+        self.assertNotIn("Rendered ", self.stdout.getvalue())
+        self.assertEqual(self.gallery_snapshot(), original)
+
+    def test_publication_preserves_ignored_and_custom_stop_handlers(self):
+        original_replace = os.replace
+        delivered = []
+
+        def handler(signum, frame):
+            delivered.append(signum)
+            probe = self.probe_lock()
+            self.assertEqual(probe.returncode, 0, probe.stderr)
+
+        def replace(source, destination, **kwargs):
+            original_replace(source, destination, **kwargs)
+            if destination == self.preview.name:
+                for signum in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT, signal.SIGTERM):
+                    signal.raise_signal(signum)
+
+        with contextlib.ExitStack() as handlers:
+            for signum, disposition in (
+                (signal.SIGHUP, signal.SIG_IGN), (signal.SIGTERM, handler), (signal.SIGINT, handler),
+            ):
+                previous = signal.signal(signum, disposition)
+                handlers.callback(signal.signal, signum, previous)
+            with mock.patch.object(os, "replace", replace):
+                self.run_render()
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            for signum in (signal.SIGTERM, signal.SIGINT):
+                self.assertIs(signal.getsignal(signum), handler)
+
+        self.assertEqual(delivered, [signal.SIGTERM, signal.SIGINT])
+        self.assert_provenance_rebuilt()
+
+    CLI_RENDER_PROBE = """
+import os
+from pathlib import Path
+import runpy
+import signal
+import socket
+import stat
+import sys
+import threading
+
+path, checkout, descriptor, phase, signum = sys.argv[1:]
+control = socket.socket(fileno=int(descriptor))
+signum = signal.Signals(int(signum))
+signal.signal(signum, signal.default_int_handler if signum == signal.SIGINT else signal.SIG_DFL)
+main = runpy.run_path(path)["main"]
+gallery = main.__globals__
+gallery["__file__"] = str(Path(checkout) / "tools/shader_gallery.py")
+
+def pause():
+    control.sendall(b"r")
+    if control.recv(1) != b"g":
+        raise RuntimeError("render probe lost its control connection")
+
+def stage(root, shader_ids, preview_times, records, scratch):
+    if phase == "native":
+        pause()
+    for shader_id in shader_ids:
+        preview = scratch / f"{shader_id}.webp"
+        preview.write_bytes(b"encoded still")
+        records[shader_id] = {
+            "sourceSha256": "a" * 64,
+            "previewSha256": gallery["file_hash"](preview),
+            "timeSeconds": gallery["DEFAULT_TIME"],
+        }
+
+gallery["stage_render"] = stage
+if phase in ("rename", "sync"):
+    # While paused, only the worker can receive the parent's process-directed signal.
+    worker_ready = threading.Event()
+    worker_exit = threading.Event()
+
+    def worker():
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signum})
+        worker_ready.set()
+        worker_exit.wait()
+
+    threading.Thread(target=worker, daemon=True).start()
+    if not worker_ready.wait(5):
+        raise RuntimeError("render probe worker did not start")
+
+    def pause_publication():
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signum})
+        try:
+            pause()
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+if phase == "rename":
+    original_replace = os.replace
+
+    def replace(source, destination, **kwargs):
+        original_replace(source, destination, **kwargs)
+        if destination == "aurora.webp":
+            pause_publication()
+
+    os.replace = replace
+elif phase == "sync":
+    original_sync = gallery["sync_descriptor"]
+
+    def sync(descriptor):
+        if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            return original_sync(descriptor)
+        pause_publication()
+        original_sync(descriptor)
+        control.sendall(b"s")
+
+    gallery["sync_descriptor"] = sync
+elif phase == "lock":
+    original_wait = gallery["wait_for_render_lock"]
+
+    def wait(descriptor):
+        control.sendall(b"r")
+        original_wait(descriptor)
+
+    gallery["wait_for_render_lock"] = wait
+
+sys.argv = [path, "render"]
+main()
+"""
+
+    @contextlib.contextmanager
+    def paused_render_cli(self, phase, signum, *, full_output=False):
+        (self.root / "index.json").write_text(
+            json.dumps({**self.index, "defaultShaderID": self.index["shaders"][0]}), encoding="utf-8",
+        )
+        with contextlib.ExitStack() as connections:
+            parent, child = socket.socketpair()
+            connections.enter_context(parent)
+            connections.enter_context(child)
+            parent.settimeout(5)
+            output = subprocess.DEVNULL
+            if full_output:
+                reader, output = os.pipe()
+                connections.callback(os.close, reader)
+                connections.callback(os.close, output)
+                os.set_blocking(output, False)
+                for chunk in (b"x" * 4096, b"x"):
+                    with contextlib.suppress(BlockingIOError):
+                        while True:
+                            os.write(output, chunk)
+                os.set_blocking(output, True)
+
+            process = subprocess.Popen(
+                [
+                    sys.executable, "-I", "-B", "-c", self.CLI_RENDER_PROBE,
+                    str(ROOT / "tools/shader_gallery.py"), str(self.root), str(child.fileno()), phase, str(int(signum)),
+                ],
+                pass_fds=(child.fileno(),), stdout=output, stderr=output,
+            )
+            child.close()
+            try:
+                self.assertEqual(parent.recv(1), b"r", process.poll())
+                yield process, parent
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=5)
+
+    def test_cli_finishes_publication_before_stopping_with_full_output_pipes(self):
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(signal=signum.name):
+                self.prepare_partial_install()
+                with self.paused_render_cli("rename", signum, full_output=True) as (process, control):
+                    process.send_signal(signum)
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        process.wait(timeout=0.1)
+                    control.sendall(b"g")
+                    self.assertEqual(process.wait(timeout=5), -signum)
+                self.assert_provenance_rebuilt()
+                self.assertEqual(list((self.root / ".cache/gallery").iterdir()), [])
+                probe = self.probe_lock()
+                self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    def test_cli_waits_for_final_directory_sync_before_stopping(self):
+        self.prepare_partial_install()
+        with self.paused_render_cli("sync", signal.SIGTERM) as (process, control):
+            process.send_signal(signal.SIGTERM)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                process.wait(timeout=0.1)
+            self.assert_provenance_rebuilt()
+            probe = self.probe_lock()
+            self.assertEqual(probe.returncode, self.LOCK_BUSY_EXIT, probe.stderr)
+            control.sendall(b"g")
+            self.assertEqual(control.recv(1), b"s")
+            self.assertEqual(process.wait(timeout=5), -signal.SIGTERM)
+        self.assertEqual(list((self.root / ".cache/gallery").iterdir()), [])
+        probe = self.probe_lock()
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    def test_cli_stops_promptly_during_native_work_and_lock_wait(self):
+        self.prepare_partial_install()
+        original = self.gallery_snapshot()
+        with self.paused_render_cli("native", signal.SIGINT) as (process, _):
+            process.send_signal(signal.SIGINT)
+            self.assertEqual(process.wait(timeout=5), -signal.SIGINT)
+        self.assertEqual(self.gallery_snapshot(), original)
+
+        with self.lock.open("r+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with self.paused_render_cli("lock", signal.SIGINT) as (process, _):
+                process.send_signal(signal.SIGINT)
+                self.assertEqual(process.wait(timeout=5), -signal.SIGINT)
         self.assertEqual(self.gallery_snapshot(), original)
 
     def test_rename_reporting_an_error_after_taking_effect_continues(self):
@@ -1840,6 +2049,26 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 self.assertTrue(
                     warnings[0].startswith(f"{path}: rename reported an error after it took effect: "), warnings,
                 )
+
+    def test_rename_recovery_succeeds_with_a_closed_stderr_pipe(self):
+        original_replace = os.replace
+        for name in (self.preview.name, self.manifest.name):
+            with self.subTest(destination=name):
+                self.prepare_partial_install()
+
+                def replace(source, destination, **kwargs):
+                    original_replace(source, destination, **kwargs)
+                    if destination == name:
+                        raise FileNotFoundError(errno.ENOENT, "No such file or directory", source)
+
+                reader, writer = os.pipe()
+                os.close(reader)
+                with io.TextIOWrapper(os.fdopen(writer, "wb", buffering=0), write_through=True) as stderr:
+                    with mock.patch.object(os, "replace", replace):
+                        self.run_render(stderr=stderr)
+
+                self.assert_provenance_rebuilt()
+                self.assertFalse(self.temporary_outputs())
 
     def test_rename_error_is_raised_when_the_destination_cannot_be_checked(self):
         self.prepare_partial_install()
@@ -2138,6 +2367,18 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 sync(7)
 
         fcntl_module.fcntl.assert_called_once_with(7, 51)
+
+    def test_sync_retries_an_interrupted_full_drive_flush(self):
+        sync = GALLERY["sync_descriptor"]
+        full_sync = mock.Mock(side_effect=[InterruptedError(errno.EINTR, "Interrupted system call"), 0])
+        fcntl_module = SimpleNamespace(F_FULLFSYNC=51, fcntl=full_sync)
+
+        with mock.patch.dict(sync.__globals__, {"fcntl": fcntl_module}):
+            with mock.patch.object(os, "fsync") as fsync:
+                sync(7)
+
+        fsync.assert_not_called()
+        self.assertEqual(full_sync.call_args_list, [mock.call(7, 51), mock.call(7, 51)])
         fsync.assert_not_called()
 
     def test_sync_falls_back_only_when_full_drive_flush_is_unavailable(self):

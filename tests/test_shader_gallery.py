@@ -1672,14 +1672,13 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 raise OSError(errno.EIO, "I/O error", destination)
             return original_replace(source, destination, **kwargs)
 
-        # A full render that rebuilds corrupt provenance must be repeated in full, so the advice names no subset.
-        for provenance, selected, installed in (
-            ("{}", ["aurora"], [self.preview]),
-            ("{", None, [self.preview, waves]),
-        ):
+        for provenance, selected in (("{}", ["aurora"]), ("{", None)):
             with self.subTest(provenance=provenance):
                 self.preview.write_bytes(b"old still")
                 waves.unlink(missing_ok=True)
+                if selected is None:
+                    waves.write_bytes(b"encoded still")
+                    waves_inode = waves.stat().st_ino
                 self.manifest.write_text(provenance, encoding="utf-8")
                 warnings = []
 
@@ -1688,50 +1687,70 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                         with self.assertRaisesRegex(OSError, r"^gallery/preview-provenance\.json: .*I/O error"):
                             self.run_render(selected)
 
-                for still in installed:
-                    self.assertEqual(still.read_bytes(), b"encoded still")
+                self.assertEqual(self.preview.read_bytes(), b"encoded still")
                 self.assertEqual(self.manifest.read_text(encoding="utf-8"), provenance)
                 self.assertFalse(self.temporary_outputs())
                 unrecorded = [message for message in warnings if message.startswith("Installed ")]
                 self.assertEqual(len(unrecorded), 1, warnings)
-                names = ", ".join(str(still.relative_to(self.root)) for still in installed)
                 self.assertTrue(unrecorded[0].startswith(
-                    f"Installed {names} but could not record them in gallery/preview-provenance.json:"
+                    "Installed gallery/previews/aurora.webp but could not record them in gallery/preview-provenance.json:"
                 ), warnings)
                 self.assertTrue(
                     unrecorded[0].endswith("Run the same render again after resolving the error."), warnings,
                 )
 
+                if selected is None:
+                    with self.assertRaisesRegex(ValueError, "Rebuild preview provenance with a full render"):
+                        self.run_render(["aurora"])
+                    self.native.assert_not_called()
+                    self.run_render()
+                    self.assert_provenance_rebuilt()
+                    self.assertEqual(waves.stat().st_ino, waves_inode)
+
     def test_interrupted_install_names_installed_stills(self):
-        for interrupt_at, installed in (
-            ("waves.webp", ["aurora"]),
-            ("preview-provenance.json", ["aurora", "waves", "starfield"]),
+        original_replace = os.replace
+        for interrupt_at, rename_completed, installed in (
+            ("aurora.webp", False, ()),
+            ("aurora.webp", True, ("aurora",)),
+            ("waves.webp", False, ("aurora",)),
+            ("waves.webp", True, ("aurora", "waves")),
+            ("preview-provenance.json", False, ("aurora", "waves", "starfield")),
+            ("preview-provenance.json", True, ("aurora", "waves", "starfield")),
         ):
-            with self.subTest(interrupt_at=interrupt_at):
+            with self.subTest(interrupt_at=interrupt_at, rename_completed=rename_completed):
                 self.prepare_partial_install()
                 original_provenance = self.manifest.read_bytes()
-                original_replace = os.replace
+                expected_previews = {path.name: path.read_bytes() for path in self.preview.parent.glob("*.webp")}
+                expected_previews.update({f"{shader_id}.webp": b"encoded still" for shader_id in installed})
                 warnings = []
 
                 def replace(source, destination, **kwargs):
+                    if destination != interrupt_at or rename_completed:
+                        original_replace(source, destination, **kwargs)
                     if destination == interrupt_at:
                         raise KeyboardInterrupt
-                    return original_replace(source, destination, **kwargs)
 
                 with mock.patch.object(os, "replace", replace):
                     with mock.patch.dict(self.render.__globals__, {"warn": warnings.append}):
                         with self.assertRaises(KeyboardInterrupt):
                             self.run_render()
 
-                for shader_id in installed:
-                    self.assertEqual(self.preview.with_name(f"{shader_id}.webp").read_bytes(), b"encoded still")
-                self.assertEqual(self.manifest.read_bytes(), original_provenance)
+                self.assertEqual(
+                    {path.name: path.read_bytes() for path in self.preview.parent.glob("*.webp")}, expected_previews,
+                )
+                if rename_completed and interrupt_at == self.manifest.name:
+                    self.assert_provenance_rebuilt()
+                else:
+                    self.assertEqual(self.manifest.read_bytes(), original_provenance)
                 self.assertFalse(self.temporary_outputs())
-                names = ", ".join(f"gallery/previews/{shader_id}.webp" for shader_id in installed)
-                self.assertEqual(warnings, [
-                    f"Installed {names}, then render was interrupted. "
-                    "gallery/preview-provenance.json may not record them. Run the same render again."
-                ])
+                if installed:
+                    names = ", ".join(f"gallery/previews/{shader_id}.webp" for shader_id in installed)
+                    self.assertEqual(warnings, [
+                        f"Installed {names}, then render was interrupted. "
+                        "gallery/preview-provenance.json may not record them. Run the same render again."
+                    ])
+                else:
+                    self.assertEqual(warnings, [])
                 probe = self.probe_lock()
                 self.assertEqual(probe.returncode, 0, probe.stderr)
 

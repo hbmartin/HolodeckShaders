@@ -347,11 +347,20 @@ def install_render_provenance(gallery, staged, lock_descriptor):
 
 
 def warn_unrecorded_stills(installed, error):
-    if installed:
-        names = ", ".join(str(path) for _, path in installed)
+    if not installed:
+        return
+    names = ", ".join(str(path) for _, path in installed)
+    # Repeating the render also refreshes byte-identical records and keeps a provenance rebuild a full render.
+    if isinstance(error, Exception):
         warn(
             f"Installed {names} but could not record them in {PROVENANCE_PATH}: {error}. "
-            "Render the affected stills again after resolving the error."
+            "Run the same render again after resolving the error."
+        )
+    else:
+        # An interruption can arrive after a provenance rename has already returned.
+        warn(
+            f"Installed {names}, then render was interrupted. "
+            f"{PROVENANCE_PATH} may not record them. Run the same render again."
         )
 
 
@@ -516,28 +525,30 @@ def publish_render(
             (shader_id, path) for shader_id, path in preview_paths.items()
             if preview_needs_update(previews, path, scratch / path.name)
         ]
-        for position, (_, path) in enumerate(changed):
-            try:
-                require_current_render_lock(gallery, lock_descriptor)
-            except OSError as error:
-                # Another render may have published on a replacement lock. Our snapshot is no longer safe to write.
-                warn_unrecorded_stills(changed[:position], error)
-                raise
-            try:
-                replace_render_output(scratch / path.name, previews, path)
-            except OSError:
-                if position:
-                    # Free the obsolete manifest's space. The cleanup callback reports a file left behind.
-                    remove_staged_provenance(gallery, staged_manifest, report=False)
-                    record_installed_stills(
-                        gallery, lock_descriptor, outputs, previous, staged_records,
-                        changed[:position], changed[position:],
-                    )
-                raise
+        # Stills installed since provenance last matched them.
+        unrecorded = []
         try:
+            for entry in changed:
+                _, path = entry
+                # Another render may have published on a replacement lock. Our snapshot is no longer safe to write.
+                require_current_render_lock(gallery, lock_descriptor)
+                try:
+                    replace_render_output(scratch / path.name, previews, path)
+                except OSError:
+                    if unrecorded:
+                        # Free the obsolete manifest's space. The cleanup callback reports a file left behind.
+                        remove_staged_provenance(gallery, staged_manifest, report=False)
+                        record_installed_stills(
+                            gallery, lock_descriptor, outputs, previous, staged_records,
+                            unrecorded, changed[len(unrecorded):],
+                        )
+                        # record_installed_stills reports its own outcome, including failure.
+                        unrecorded = []
+                    raise
+                unrecorded.append(entry)
             install_render_provenance(gallery, staged_manifest, lock_descriptor)
-        except OSError as error:
-            warn_unrecorded_stills(changed, error)
+        except BaseException as error:
+            warn_unrecorded_stills(unrecorded, error)
             raise
 
 

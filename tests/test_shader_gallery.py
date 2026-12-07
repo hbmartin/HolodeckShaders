@@ -1437,7 +1437,7 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
 
                     if replaced:
                         self.assertRegex(str(caught.exception), r"^gallery/\.render\.lock: lock file was replaced while")
-                        self.assertNotIn("Restore it from the checkout", str(caught.exception))
+                        self.assertNotIn(GALLERY["RENDER_LOCK_RESTORE_INSTRUCTIONS"], str(caught.exception))
                     else:
                         self.assertRegex(
                             str(caught.exception),
@@ -1451,7 +1451,8 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
 
     def test_render_rejects_a_lock_file_changed_while_waiting(self):
         original_flock = fcntl.flock
-        for wait_to_change, replaced in ((1, False), (1, True), (2, True)):
+        # The first wait confirms the lock before native work. The second waits to publish.
+        for wait_to_change, replaced in ((1, False), (1, True), (2, False), (2, True)):
             with self.subTest(wait_to_change=wait_to_change, replaced=replaced):
                 original = self.gallery_snapshot()
                 waits = 0
@@ -1470,10 +1471,15 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
 
                 try:
                     with mock.patch.object(fcntl, "flock", flock):
-                        change = "replaced" if replaced else "removed"
-                        with self.assertRaisesRegex(OSError, rf"^gallery/\.render\.lock: lock file was {change}"):
+                        with self.assertRaises(OSError) as caught:
                             self.run_render()
 
+                    change = "replaced" if replaced else "removed"
+                    self.assertRegex(str(caught.exception), rf"^gallery/\.render\.lock: lock file was {change}")
+                    if replaced:
+                        self.assertNotIn(GALLERY["RENDER_LOCK_RESTORE_INSTRUCTIONS"], str(caught.exception))
+                    else:
+                        self.assertIn(GALLERY["RENDER_LOCK_RESTORE_INSTRUCTIONS"], str(caught.exception))
                     self.assertEqual(waits, wait_to_change)
                     if wait_to_change == 1:
                         self.native.assert_not_called()
@@ -1658,28 +1664,76 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         ), warnings)
 
     def test_failed_final_manifest_rename_names_installed_stills(self):
-        self.manifest.write_text("{}", encoding="utf-8")
-        original_provenance = self.manifest.read_bytes()
         original_replace = os.replace
-        warnings = []
+        waves = self.preview.with_name("waves.webp")
 
         def replace(source, destination, **kwargs):
             if destination == self.manifest.name:
                 raise OSError(errno.EIO, "I/O error", destination)
             return original_replace(source, destination, **kwargs)
 
-        with mock.patch.object(os, "replace", replace):
-            with mock.patch.dict(self.render.__globals__, {"warn": warnings.append}):
-                with self.assertRaisesRegex(OSError, r"^gallery/preview-provenance\.json: .*I/O error"):
-                    self.run_render(["aurora"])
+        # A full render that rebuilds corrupt provenance must be repeated in full, so the advice names no subset.
+        for provenance, selected, installed in (
+            ("{}", ["aurora"], [self.preview]),
+            ("{", None, [self.preview, waves]),
+        ):
+            with self.subTest(provenance=provenance):
+                self.preview.write_bytes(b"old still")
+                waves.unlink(missing_ok=True)
+                self.manifest.write_text(provenance, encoding="utf-8")
+                warnings = []
 
-        self.assertEqual(self.preview.read_bytes(), b"encoded still")
-        self.assertEqual(self.manifest.read_bytes(), original_provenance)
-        self.assertFalse(self.temporary_outputs())
-        self.assertEqual(len(warnings), 1, warnings)
-        self.assertTrue(warnings[0].startswith(
-            "Installed gallery/previews/aurora.webp but could not record them in gallery/preview-provenance.json:"
-        ), warnings)
+                with mock.patch.object(os, "replace", replace):
+                    with mock.patch.dict(self.render.__globals__, {"warn": warnings.append}):
+                        with self.assertRaisesRegex(OSError, r"^gallery/preview-provenance\.json: .*I/O error"):
+                            self.run_render(selected)
+
+                for still in installed:
+                    self.assertEqual(still.read_bytes(), b"encoded still")
+                self.assertEqual(self.manifest.read_text(encoding="utf-8"), provenance)
+                self.assertFalse(self.temporary_outputs())
+                unrecorded = [message for message in warnings if message.startswith("Installed ")]
+                self.assertEqual(len(unrecorded), 1, warnings)
+                names = ", ".join(str(still.relative_to(self.root)) for still in installed)
+                self.assertTrue(unrecorded[0].startswith(
+                    f"Installed {names} but could not record them in gallery/preview-provenance.json:"
+                ), warnings)
+                self.assertTrue(
+                    unrecorded[0].endswith("Run the same render again after resolving the error."), warnings,
+                )
+
+    def test_interrupted_install_names_installed_stills(self):
+        for interrupt_at, installed in (
+            ("waves.webp", ["aurora"]),
+            ("preview-provenance.json", ["aurora", "waves", "starfield"]),
+        ):
+            with self.subTest(interrupt_at=interrupt_at):
+                self.prepare_partial_install()
+                original_provenance = self.manifest.read_bytes()
+                original_replace = os.replace
+                warnings = []
+
+                def replace(source, destination, **kwargs):
+                    if destination == interrupt_at:
+                        raise KeyboardInterrupt
+                    return original_replace(source, destination, **kwargs)
+
+                with mock.patch.object(os, "replace", replace):
+                    with mock.patch.dict(self.render.__globals__, {"warn": warnings.append}):
+                        with self.assertRaises(KeyboardInterrupt):
+                            self.run_render()
+
+                for shader_id in installed:
+                    self.assertEqual(self.preview.with_name(f"{shader_id}.webp").read_bytes(), b"encoded still")
+                self.assertEqual(self.manifest.read_bytes(), original_provenance)
+                self.assertFalse(self.temporary_outputs())
+                names = ", ".join(f"gallery/previews/{shader_id}.webp" for shader_id in installed)
+                self.assertEqual(warnings, [
+                    f"Installed {names}, then render was interrupted. "
+                    "gallery/preview-provenance.json may not record them. Run the same render again."
+                ])
+                probe = self.probe_lock()
+                self.assertEqual(probe.returncode, 0, probe.stderr)
 
     def test_render_rejects_a_missing_or_invalid_publication_lock_before_native_work(self):
         self.lock.unlink()

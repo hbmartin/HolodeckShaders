@@ -39,6 +39,8 @@ RENDER_LOCK_PATH = PREVIEW_DIRECTORY.parent / ".render.lock"
 RENDER_LOCK_RESTORE_INSTRUCTIONS = (
     "Wait for all gallery renders to exit, restore it from the checkout, then render again"
 )
+# Signals that would stop render between installing stills and recording them in provenance.
+TERMINATION_SIGNALS = frozenset({signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DUPLICATE_TIMESTAMP = object()
 SHADER_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -95,6 +97,22 @@ def close_output(target, path):
     else:
         with file_io(path):
             target.close()
+
+
+@contextmanager
+def holding_termination_signals():
+    # Render is single-threaded, so blocking these signals in this thread holds them for the process.
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, TERMINATION_SIGNALS)
+    try:
+        yield
+        if signal.sigpending() & TERMINATION_SIGNALS:
+            print(
+                f"Finished installing gallery stills and {PROVENANCE_PATH} before handling the stop signal",
+                flush=True,
+            )
+    finally:
+        # Restoring the mask delivers a held signal here, through whatever handler was installed.
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 
 
 def read_json(root, path, *, object_pairs_hook=None, parse_int=int, parent_fd=None):
@@ -357,7 +375,7 @@ def warn_unrecorded_stills(installed, error):
             "Run the same render again after resolving the error."
         )
     else:
-        # An interruption can arrive after a provenance rename has already returned.
+        # Stop signals wait for publication, but another interruption can follow a provenance rename that returned.
         warn(
             f"Installed {names}, then render was interrupted. "
             f"{PROVENANCE_PATH} may not record them. Run the same render again."
@@ -419,9 +437,24 @@ def sync_descriptor(descriptor):
 
 def replace_render_output(staged, directory, path, *, source_directory=None):
     try:
-        os.replace(staged, path.name, src_dir_fd=source_directory, dst_dir_fd=directory)
+        staged_info = os.stat(staged, dir_fd=source_directory, follow_symlinks=False)
+        try:
+            os.replace(staged, path.name, src_dir_fd=source_directory, dst_dir_fd=directory)
+        except OSError as error:
+            # A network filesystem can retry a rename that already took effect and report the retry's error.
+            if not holds_staged_output(directory, path, staged_info):
+                raise
+            warn(f"{path}: rename reported an error after it took effect: {error}")
     except OSError as error:
         raise OSError(f"{path}: {error}") from error
+
+
+def holds_staged_output(directory, path, staged_info):
+    try:
+        current = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+    except OSError:
+        return False
+    return os.path.samestat(current, staged_info)
 
 
 def preview_needs_update(previews, path, staged):
@@ -527,43 +560,31 @@ def publish_render(
         ]
         # Stills installed since provenance last matched them.
         unrecorded = []
-        in_flight = None
-        try:
-            for entry in changed:
-                _, path = entry
-                # Another render may have published on a replacement lock. Our snapshot is no longer safe to write.
-                require_current_render_lock(gallery, lock_descriptor)
-                try:
-                    in_flight = entry
-                    replace_render_output(scratch / path.name, previews, path)
-                except OSError:
-                    in_flight = None
-                    if unrecorded:
-                        # Free the obsolete manifest's space. The cleanup callback reports a file left behind.
-                        remove_staged_provenance(gallery, staged_manifest, report=False)
-                        record_installed_stills(
-                            gallery, lock_descriptor, outputs, previous, staged_records,
-                            unrecorded, changed[len(unrecorded):],
-                        )
-                        # record_installed_stills reports its own outcome, including failure.
-                        unrecorded = []
-                    raise
-                unrecorded.append(entry)
-                in_flight = None
-            install_render_provenance(gallery, staged_manifest, lock_descriptor)
-        except BaseException as error:
-            if in_flight is not None and in_flight not in unrecorded:
-                # An interruption can arrive after the rename consumes the staged file.
-                _, path = in_flight
-                try:
-                    (scratch / path.name).lstat()
-                except FileNotFoundError:
-                    unrecorded.append(in_flight)
-                except OSError:
-                    # Preserve the original error if the staged file cannot be checked.
-                    pass
-            warn_unrecorded_stills(unrecorded, error)
-            raise
+        # A stop signal waits until stills and provenance agree. Waiting for the lock stays interruptible.
+        with holding_termination_signals():
+            try:
+                for entry in changed:
+                    _, path = entry
+                    # Another render may have published on a replacement lock. Our snapshot is no longer safe to write.
+                    require_current_render_lock(gallery, lock_descriptor)
+                    try:
+                        replace_render_output(scratch / path.name, previews, path)
+                    except OSError:
+                        if unrecorded:
+                            # Free the obsolete manifest's space. The cleanup callback reports a file left behind.
+                            remove_staged_provenance(gallery, staged_manifest, report=False)
+                            record_installed_stills(
+                                gallery, lock_descriptor, outputs, previous, staged_records,
+                                unrecorded, changed[len(unrecorded):],
+                            )
+                            # record_installed_stills reports its own outcome, including failure.
+                            unrecorded = []
+                        raise
+                    unrecorded.append(entry)
+                install_render_provenance(gallery, staged_manifest, lock_descriptor)
+            except BaseException as error:
+                warn_unrecorded_stills(unrecorded, error)
+                raise
 
 
 def stage_render(root, shader_ids, preview_times, provenance, scratch):

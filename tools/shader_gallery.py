@@ -138,41 +138,42 @@ def defer_render_signals(pending, warnings, warning_output, *, cli):
     dispositions = {}
     previous_mask = None
     delivered = False
-    replaying_callables = {}
-    late_callables = None
+    held = {}
+    late = {}
+    replaying_callables = None
+    collecting_late = True
 
     def remember(signum, frame):
-        late = late_callables if signum in replaying_callables else pending
-        if delivered or late is None:
+        callable_arrival = replaying_callables is not None and signum in replaying_callables
+        if delivered or (callable_arrival and not collecting_late):
             # Render could not put the original handler back. Act on the signal as that handler would.
             forward_render_signal(signum, frame, dispositions[signum])
             return
+        if callable_arrival:
+            late.setdefault(signum, frame)
+        elif replaying_callables is None:
+            held.setdefault(signum, frame)
         pending.setdefault(signum, frame)
-        # While replaying, the handler runs after those queued, even if its signal is already held.
-        late.setdefault(signum, frame)
 
-    @contextmanager
-    def replay_held_signals(handlers):
-        """Queue callable stops from here on, restore handlers in the body, then run every queued handler."""
-        nonlocal replaying_callables, late_callables
-        queue = late_callables = {}
+    def begin_replay(handlers):
+        nonlocal replaying_callables
         replaying_callables = handlers
-        # Only render's collector receives stops until the body restores handlers, so no handler can
-        # raise while the held signals are copied. Copy a list, as the collector can add to pending.
-        for signum, frame in list(pending.items()):
-            if signum in handlers:
-                queue.setdefault(signum, frame)
-        try:
-            yield
-        finally:
-            try:
-                # Stops that arrive meanwhile are queued, so a handler cannot be forwarded and raise first.
-                replay_render_handlers(queue, handlers)
-            finally:
-                # Forward later stops, then run any queued just before the switch. A second exception
-                # on entry to this drain can still skip one; Python cannot close that window.
-                late_callables = None
-                replay_render_handlers(queue, handlers)
+
+    def forward_later_stops():
+        nonlocal collecting_late
+        collecting_late = False
+
+    def finish_replay(handlers):
+        with ExitStack() as replay:
+            # Drain arrivals caught just before switching the remaining collectors to forwarding.
+            replay.callback(replay_render_handlers, late, handlers)
+            replay.callback(forward_later_stops)
+            replay.callback(replay_render_handlers, late, handlers)
+            # Keep held stops ahead of late arrivals even if the first call is interrupted on entry.
+            replay.callback(replay_render_handlers, held, handlers)
+            # Setup may have been interrupted before new arrivals were routed to the late queue.
+            begin_replay(handlers)
+            replay_render_handlers(held, handlers)
 
     def start():
         nonlocal previous_mask
@@ -211,7 +212,7 @@ def defer_render_signals(pending, warnings, warning_output, *, cli):
                     reported = report_publication_warnings(warnings, pending, warning_output, deadline=deadline)
         finally:
             try:
-                deliver_render_signals(pending, dispositions, replay_held_signals, cli=cli)
+                deliver_render_signals(pending, dispositions, begin_replay, finish_replay, cli=cli)
             finally:
                 delivered = True
         # A stop's handler has returned, and the caller may be waiting to act on it. Write only
@@ -220,7 +221,7 @@ def defer_render_signals(pending, warnings, warning_output, *, cli):
             write_warnings_directly(warnings)
 
 
-def deliver_render_signals(pending, dispositions, replay_held_signals, *, cli):
+def deliver_render_signals(pending, dispositions, begin_replay, finish_replay, *, cli):
     cli_sigint = cli and dispositions.get(signal.SIGINT) is signal.default_int_handler
     fatal = {signum for signum, handler in dispositions.items() if handler == signal.SIG_DFL}
     if cli_sigint:
@@ -230,9 +231,11 @@ def deliver_render_signals(pending, dispositions, replay_held_signals, *, cli):
     # Replay every callable handler, even when one raises. A fatal default must run last.
     with ExitStack() as delivery:
         delivery.callback(deliver_fatal_render_signal, pending, fatal, cli_sigint=cli_sigint)
-        with replay_held_signals(callables), ExitStack() as restore:
+        delivery.callback(finish_replay, callables)
+        with ExitStack() as restore:
             for signum, handler in callables.items():
                 restore.callback(set_signal_handler, signum, handler)
+            begin_replay(callables)
 
 
 def replay_render_handlers(queue, handlers):
@@ -241,7 +244,10 @@ def replay_render_handlers(queue, handlers):
         while queue:
             signum = next(iter(queue))
             # Removed before the call, so a handler that raises does not run again.
-            handlers[signum](signum, queue.pop(signum))
+            if signum in handlers:
+                handlers[signum](signum, queue.pop(signum))
+            else:
+                queue.pop(signum)
     finally:
         if queue:
             replay_render_handlers(queue, handlers)
@@ -337,14 +343,22 @@ def in_memory_stream(stream):
 
 
 def output_cannot_block(stream):
-    """Whether writing to stream cannot wait for a reader: it is in memory or a regular file."""
+    """Whether the stream writes directly to memory or a regular file."""
     if in_memory_stream(stream):
         return True
-    with suppress(AttributeError, OSError, ValueError):
-        descriptor = stream.fileno()
-        if isinstance(descriptor, int) and descriptor >= 0:
-            return stat.S_ISREG(os.fstat(descriptor).st_mode)
-    # A pipe, socket or terminal can block, and a stream without a descriptor cannot say.
+    # A wrapper can expose a regular file's descriptor while also writing somewhere else.
+    if type(stream) is not io.TextIOWrapper or stream.write != io.TextIOWrapper.write.__get__(stream):
+        return False
+    buffer = stream.buffer
+    buffer_type = type(buffer)
+    if buffer_type not in (io.FileIO, io.BufferedWriter, io.BufferedRandom):
+        return False
+    if buffer.write != buffer_type.write.__get__(buffer) or buffer.flush != buffer_type.flush.__get__(buffer):
+        return False
+    raw = buffer if buffer_type is io.FileIO else buffer.raw
+    if type(raw) is io.FileIO and raw.write == io.FileIO.write.__get__(raw):
+        with suppress(OSError, ValueError):
+            return stat.S_ISREG(os.fstat(io.FileIO.fileno(raw)).st_mode)
     return False
 
 
@@ -878,7 +892,8 @@ def render(root, index, args, *, cli=False):
         )
 
     if not pending_stops:
-        print(f"Rendered {len(shader_ids)} gallery stills in {root / PREVIEW_DIRECTORY}")
+        with suppress(OSError, ValueError) if cli else nullcontext():
+            print(f"Rendered {len(shader_ids)} gallery stills in {root / PREVIEW_DIRECTORY}")
 
 
 def publish_render(

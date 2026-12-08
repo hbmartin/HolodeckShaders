@@ -2098,6 +2098,7 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
     def test_stop_signals_reach_their_handler_when_a_restore_fails(self):
         self.prepare_partial_install()
         original_signal = signal.signal
+        report_warnings = self.render.__globals__["report_publication_warnings"]
         delivered = []
 
         def handle_term(signum, frame):
@@ -2117,15 +2118,93 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 raise RuntimeError("restore refused")
             return original_signal(signum, disposition)
 
-        with mock.patch.object(signal, "signal", set_handler), self.recovered_preview_rename(stop=signal.SIGINT):
+        def hold_term_before_replay(*args, **kwargs):
+            # SIGINT is already collected when warning reporting begins.
+            signal.raise_signal(signal.SIGTERM)
+            return report_warnings(*args, **kwargs)
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(signal, "signal", set_handler))
+            stack.enter_context(self.recovered_preview_rename(stop=signal.SIGINT))
+            stack.enter_context(mock.patch.dict(self.render.__globals__, {
+                "report_publication_warnings": hold_term_before_replay,
+            }))
             with self.assertRaisesRegex(RuntimeError, "restore refused"):
                 self.run_render()
-        self.assertEqual(delivered, [signal.SIGINT, signal.SIGTERM])
+        self.assertEqual(delivered, [signal.SIGINT, signal.SIGTERM, signal.SIGTERM])
 
         # Render's collector is still installed, so a later stop has to pass through it.
         self.assertIsNot(signal.getsignal(signal.SIGTERM), handle_term)
         signal.raise_signal(signal.SIGTERM)
-        self.assertEqual(delivered, [signal.SIGINT, signal.SIGTERM, signal.SIGTERM])
+        self.assertEqual(delivered, [signal.SIGINT, signal.SIGTERM, signal.SIGTERM, signal.SIGTERM])
+        self.assert_provenance_rebuilt()
+
+    def test_stops_arriving_at_replay_setup_follow_the_held_stops(self):
+        self.prepare_partial_install()
+        delivered = []
+        late_frame = None
+        deliver = self.render.__globals__["deliver_render_signals"]
+
+        def record(signum, frame):
+            delivered.append((signum, frame))
+
+        def deliver_with_new_stops(pending, dispositions, begin, finish, *, cli):
+            def begin_with_new_stops(handlers):
+                nonlocal late_frame
+                begin(handlers)
+                late_frame = sys._getframe()
+                signal.raise_signal(signal.SIGHUP)
+                signal.raise_signal(signal.SIGTERM)
+
+            deliver(pending, dispositions, begin_with_new_stops, finish, cli=cli)
+
+        with contextlib.ExitStack() as stack:
+            for signum in (signal.SIGTERM, signal.SIGHUP):
+                stack.callback(signal.signal, signum, signal.signal(signum, record))
+            stack.enter_context(self.recovered_preview_rename(stop=signal.SIGTERM))
+            stack.enter_context(mock.patch.dict(self.render.__globals__, {
+                "deliver_render_signals": deliver_with_new_stops,
+            }))
+            self.run_render()
+
+        self.assertEqual([signum for signum, _ in delivered], [signal.SIGTERM, signal.SIGHUP, signal.SIGTERM])
+        self.assertIsNot(delivered[0][1], late_frame)
+        self.assertIs(delivered[1][1], late_frame)
+        self.assertIs(delivered[2][1], late_frame)
+        self.assert_provenance_rebuilt()
+
+    def test_host_deadline_during_replay_setup_still_restores_handlers(self):
+        self.prepare_partial_install()
+        delivered = []
+        deliver = self.render.__globals__["deliver_render_signals"]
+
+        def record(signum, frame):
+            delivered.append(signum)
+
+        def deadline(signum, frame):
+            raise TimeoutError("host deadline elapsed")
+
+        def deliver_with_deadline(pending, dispositions, begin, finish, *, cli):
+            def begin_with_deadline(handlers):
+                signal.raise_signal(signal.SIGALRM)
+
+            deliver(pending, dispositions, begin_with_deadline, finish, cli=cli)
+
+        with contextlib.ExitStack() as stack:
+            stops = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+            for signum in stops:
+                stack.callback(signal.signal, signum, signal.signal(signum, record))
+            stack.callback(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, deadline))
+            stack.enter_context(self.recovered_preview_rename(stop=signal.SIGTERM))
+            stack.enter_context(mock.patch.dict(self.render.__globals__, {
+                "deliver_render_signals": deliver_with_deadline,
+            }))
+            with self.assertRaisesRegex(TimeoutError, "host deadline elapsed"):
+                self.run_render()
+            for signum in stops:
+                self.assertIs(signal.getsignal(signum), record)
+
+        self.assertEqual(delivered, [signal.SIGTERM])
         self.assert_provenance_rebuilt()
 
     def test_queued_stops_reach_their_handlers_when_a_queued_handler_raises(self):
@@ -2377,7 +2456,7 @@ elif phase.startswith("warning-fallback-"):
             control.sendall(b"s")
 
         signal.signal(signal.SIGTERM, handle_sigterm)
-    if phase.endswith("-spawn"):
+    if phase.endswith(("-spawn", "-tee")):
         def reject_warning_writer(*args, **kwargs):
             raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
 
@@ -2391,6 +2470,18 @@ elif phase.startswith("warning-fallback-"):
                 sys.__stderr__.flush()
 
         sys.stderr = DescriptorlessStderr()
+
+    if phase.endswith("-tee"):
+        class TeeStderr(io.TextIOBase):
+            def fileno(self):
+                return sys.__stderr__.fileno()
+
+            def write(self, text):
+                sys.__stderr__.write(text)
+                os.write(1, text.encode("utf-8"))
+                return len(text)
+
+        sys.stderr = TeeStderr()
 
     original_warn = gallery["warn"]
 
@@ -2409,7 +2500,7 @@ elif phase == "render-error":
         return original_print_message(parser, message, file)
 
     argparse.ArgumentParser._print_message = announce_error
-elif phase == "stdout-flush":
+elif phase.startswith("stdout-flush"):
     class AnnouncedFlush(io.TextIOWrapper):
         announced = False
 
@@ -2419,8 +2510,11 @@ elif phase == "stdout-flush":
                 control.sendall(b"o")
             super().flush()
 
-    # Block-buffered, so the final line waits for a flush.
-    sys.stdout = AnnouncedFlush(open(1, "wb", closefd=False), encoding="utf-8")
+    unbuffered = phase.endswith("-unbuffered")
+    sys.stdout = AnnouncedFlush(
+        open(1, "wb", buffering=0 if unbuffered else -1, closefd=False), encoding="utf-8",
+        write_through=unbuffered, line_buffering=phase.endswith("-line-buffered"),
+    )
 elif phase == "warning-mask-raises":
     def raise_from_handler(received, frame):
         raise RuntimeError("mask restore interrupted")
@@ -2495,7 +2589,7 @@ def stage(root, shader_ids, preview_times, records, scratch):
         os.path.samestat(os.fstat(2), os.stat(os.devnull)) and os.get_inheritable(2)
     ):
         raise RuntimeError("native tools would not inherit the null device as stderr")
-    if phase in ("native", "lock", "recover", "flush-blocked", "stdout-flush"):
+    if phase in ("native", "lock", "recover", "flush-blocked") or phase.startswith("stdout-flush"):
         pause()
     for shader_id in shader_ids:
         preview = scratch / f"{shader_id}.webp"
@@ -2766,13 +2860,18 @@ except RuntimeError as error:
         self.assertFalse(self.temporary_outputs())
 
     def test_cli_exit_status_ignores_a_closed_stdout_pipe(self):
-        self.prepare_partial_install()
-        with self.paused_render_cli("stdout-flush", signal.SIGINT, stdout="closed") as (process, control):
-            control.sendall(b"g")
-            self.assertEqual(control.recv(1), b"o")
-            self.assertEqual(process.wait(timeout=5), 0)
-        self.assert_provenance_rebuilt()
-        self.assertFalse(self.temporary_outputs())
+        for mode in ("block-buffered", "line-buffered", "unbuffered"):
+            with self.subTest(mode=mode):
+                self.prepare_partial_install()
+                with self.paused_render_cli(
+                    f"stdout-flush-{mode}", signal.SIGINT, stdout="closed", stderr="pipe",
+                ) as (process, control):
+                    control.sendall(b"g")
+                    self.assertEqual(control.recv(1), b"o")
+                    self.assertEqual(process.wait(timeout=5), 0)
+                    self.assertEqual(process.stderr.read(), b"")
+                self.assert_provenance_rebuilt()
+                self.assertFalse(self.temporary_outputs())
 
     def test_cli_exits_on_ctrl_c_while_flushing_a_full_stdout(self):
         # Python's flush at exit would ignore Ctrl-C, so the CLI flushes stdout itself.
@@ -2889,6 +2988,22 @@ except RuntimeError as error:
                     self.assertEqual(process.wait(timeout=2.5), 0)
                 self.assert_provenance_rebuilt()
                 self.assertFalse(self.temporary_outputs())
+
+    def test_cli_warning_fallback_skips_a_stderr_tee_after_a_returning_stop_handler(self):
+        self.prepare_partial_install()
+        # The tee reports the log's descriptor, but also writes to the full stdout pipe.
+        with tempfile.TemporaryFile("w+", encoding="utf-8") as log:
+            with self.paused_render_cli(
+                "warning-fallback-returning-tee", signal.SIGTERM, full_output=True, stderr=log.fileno(),
+            ) as (process, control):
+                process.send_signal(signal.SIGTERM)
+                control.sendall(b"g")
+                self.assertEqual(control.recv(1), b"s")
+                self.assertEqual(process.wait(timeout=2.5), 0)
+            log.seek(0)
+            self.assertNotIn(self.RECOVERED_WARNING, log.read())
+        self.assert_provenance_rebuilt()
+        self.assertFalse(self.temporary_outputs())
 
     def test_cli_exits_on_ctrl_c_while_reporting_a_render_error(self):
         with self.paused_render_cli("render-error", signal.SIGINT, full_output=True) as (process, control):

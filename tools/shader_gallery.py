@@ -8,6 +8,7 @@ import errno
 import fcntl
 import hashlib
 import html
+import io
 import json
 import os
 from pathlib import Path
@@ -34,7 +35,7 @@ STEP_SUMMARY_LIMIT = 1024 * 1024
 CHECKER_SUMMARY_LIMIT = 2 * 1024
 CHECKER_SUMMARY_HEAD = 512
 CHECKER_TIMEOUT = 30
-# Seconds render keeps waiting for warning output once it holds a stop signal.
+# Seconds render allows for warning output when stopping.
 STOP_WARNING_TIMEOUT = 1
 # Seconds between checks for a held stop signal while render waits for warning output.
 STOP_WARNING_POLL = 0.05
@@ -105,12 +106,21 @@ def close_output(target, path):
             target.close()
 
 
-@contextmanager
-def defer_render_signals(pending, warnings, *, cli):
-    """Hold stop signals from start() until exit, then report warnings and deliver the held signals."""
+def require_render_signal_context():
     if threading.current_thread() is not threading.main_thread():
-        # Only the main thread can install signal handlers. Fail before native work, not at publication.
         raise ValueError("render must run in the main thread so it can defer stop signals during publication")
+    try:
+        from concurrent import interpreters
+    except ImportError:
+        # Python < 3.14 has no public subinterpreter API. An unsupported setter fails during setup.
+        return
+    if interpreters.get_current().id != interpreters.get_main().id:
+        raise ValueError("render must run in the main interpreter so it can defer stop signals during publication")
+
+
+@contextmanager
+def defer_render_signals(pending, warnings, warning_output, *, cli):
+    """Hold stop signals from start() until exit, then report warnings and deliver the held signals."""
     dispositions = {}
     previous_mask = None
 
@@ -126,24 +136,37 @@ def defer_render_signals(pending, warnings, *, cli):
             previous = signal.getsignal(signum)
             if previous is None or previous == signal.SIG_IGN:
                 continue
-            dispositions[signum] = previous
-            signal.signal(signum, remember)
+            try:
+                signal.signal(signum, remember)
+            finally:
+                # An interrupted setter may leave the previous handler in place.
+                if signal.getsignal(signum) is remember:
+                    dispositions[signum] = previous
         # Python does not retry every filesystem call that a stop signal could interrupt.
         signal.pthread_sigmask(signal.SIG_BLOCK, dispositions)
 
     try:
         yield start
     finally:
+        deadline = None
+        reported = False
         try:
             try:
                 if previous_mask is not None:
                     # Collect any signals pending in the kernel, and keep collecting during warning output.
                     signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+            except BaseException:
+                # A caller's handler can interrupt us without adding a signal to pending.
+                deadline = monotonic() + STOP_WARNING_TIMEOUT
+                raise
             finally:
-                # The mask changes before pending handlers run, so one that raises cannot skip the warnings.
-                report_publication_warnings(warnings, pending, deferring=previous_mask is not None)
+                if dispositions or deadline is not None:
+                    reported = report_publication_warnings(warnings, pending, warning_output, deadline=deadline)
         finally:
             deliver_render_signals(pending, dispositions, cli=cli)
+        # A fallback may block. Run it only with the original handlers back in place and no held stop.
+        if not reported and not pending:
+            write_warnings_directly(warnings)
 
 
 def deliver_render_signals(pending, dispositions, *, cli):
@@ -196,7 +219,7 @@ def deliver_fatal_render_signal(pending, fatal, *, cli_sigint):
 
 def raise_held_fatal_signal(pending, fatal):
     signum = next((signum for signum in pending if signum in fatal), None)
-    if signum is not None:
+    if signum is not None and signal.getsignal(signum) == signal.SIG_DFL:
         # Deliver on this thread before restoring Python's SIGINT handler. A process-directed
         # signal could reach another thread after the restore.
         signal.raise_signal(signum)
@@ -205,52 +228,73 @@ def raise_held_fatal_signal(pending, fatal):
 
 
 def set_signal_handler(signum, handler):
-    """Install handler even when a pending Python handler raises first, then raise the first such error."""
-    error = None
-    while True:
+    """Retry a setter interrupted by a handler, then propagate the first error."""
+    first_error = None
+    for _ in range(3):
         try:
             signal.signal(signum, handler)
-        except BaseException as raised:
-            # signal.signal runs pending handlers before it changes anything. With a valid signal and
-            # handler on the main thread, only those handlers raise, so another attempt can succeed.
-            if error is None:
-                error = raised
-            continue
-        break
-    if error is not None:
-        raise error
+        except BaseException as error:
+            # A pending handler can raise any exception before signal.signal changes the disposition.
+            if first_error is None:
+                first_error = error
+        else:
+            break
+    if first_error is not None:
+        raise first_error
 
 
-def report_publication_warnings(warnings, pending, *, deferring):
+def prepare_publication_stderr():
     stderr = sys.stderr
-    if not warnings or stderr is None:
-        return
-    descriptor = None
-    if deferring:
-        # An in-memory stream has no descriptor and cannot block, so it needs no child.
-        with suppress(AttributeError, OSError, ValueError):
-            descriptor = stderr.fileno()
-    if descriptor is None or not write_warnings_in_child(stderr, descriptor, warnings, pending):
-        for message in warnings:
-            warn_quietly(message)
+    if (
+        (isinstance(stderr, io.StringIO) and stderr.write == io.StringIO.write.__get__(stderr))
+        or (
+            isinstance(stderr, io.TextIOWrapper)
+            and stderr.write == io.TextIOWrapper.write.__get__(stderr)
+            and type(io.TextIOWrapper.buffer.__get__(stderr)) is io.BytesIO
+        )
+    ):
+        return stderr, None, True
+    with suppress(AttributeError, OSError, ValueError):
+        descriptor = stderr.fileno()
+        if isinstance(descriptor, int) and descriptor >= 0:
+            encoding = getattr(stderr, "encoding", None) or "utf-8"
+            # Keep buffered diagnostics ahead of subprocess output while stops are still interruptible.
+            stderr.flush()
+            return stderr, (descriptor, encoding), False
+    return stderr, None, False
 
 
-def write_warnings_in_child(stderr, descriptor, warnings, pending):
-    """Write warnings through a child that render can stop waiting for. Return False if none started.
+def report_publication_warnings(warnings, pending, warning_output, *, deadline):
+    """Report what we can while deferring signals. Return False if direct fallback is needed."""
+    if not warnings or sys.stderr is None:
+        return True
+    stderr, writer_target, in_memory = warning_output
+    if sys.stderr is not stderr:
+        return False
+    if in_memory:
+        write_warnings_directly(warnings)
+        return True
+    if writer_target is None:
+        return False
+    return write_warnings_in_child(*writer_target, warnings, pending, deadline=deadline)
 
-    Render waits as long as output takes until it holds a stop signal, then allows STOP_WARNING_TIMEOUT more.
-    """
+
+def write_warnings_directly(warnings):
+    for message in warnings:
+        warn_quietly(message)
+
+
+def write_warnings_in_child(descriptor, encoding, warnings, pending, *, deadline):
+    """Write through a child that render can stop waiting for. Return False if none started."""
     # A shared pipe can fill after it reports readiness. Only the child can block on stderr.
-    encoding = getattr(stderr, "encoding", None) or "utf-8"
+    if pending and deadline is None:
+        deadline = monotonic() + STOP_WARNING_TIMEOUT
     try:
         data = "".join(f"{WARNING_PREFIX}{message}\n" for message in warnings).encode(
             encoding, errors="backslashreplace",
         )
     except LookupError:
         return False
-    with suppress(OSError, ValueError):
-        # Keep earlier buffered output ahead of the child's output.
-        stderr.flush()
     copy_warnings = (
         "import shutil, sys\n"
         "shutil.copyfileobj(sys.stdin.buffer, sys.stdout.buffer)\n"
@@ -263,11 +307,8 @@ def write_warnings_in_child(stderr, descriptor, warnings, pending):
             start_new_session=True, bufsize=0,
         )
     except (OSError, ValueError):
-        # The caller then writes in-process. That write has no time limit, so it could delay a stop
-        # only if stderr is also full.
         return False
 
-    deadline = None
     data_to_send = data
     try:
         with suppress(OSError, ValueError):
@@ -697,11 +738,11 @@ def render(root, index, args, *, cli=False):
     preview_paths = {shader_id: PREVIEW_DIRECTORY / f"{shader_id}.webp" for shader_id in shader_ids}
     full_render = len(shader_ids) == len(indexed)
 
+    require_render_signal_context()
     warnings = []
     pending_stops = {}
-    with ExitStack() as outputs:
-        # ExitStack closes the publication lock and scratch before reporting warnings or delivering signals.
-        defer_stops = outputs.enter_context(defer_render_signals(pending_stops, warnings, cli=cli))
+    # Close the publication lock and scratch before reporting warnings or delivering signals.
+    with ExitStack() as stops, ExitStack() as outputs:
         gallery = outputs.enter_context(open_input_directory(root, PREVIEW_DIRECTORY.parent))
         with open_render_previews(gallery, missing_ok=True) as previews:
             if previews is not None:
@@ -725,6 +766,9 @@ def render(root, index, args, *, cli=False):
                 )
         staged_records = {}
         stage_render(root, shader_ids, preview_times, staged_records, scratch)
+        defer_stops = stops.enter_context(
+            defer_render_signals(pending_stops, warnings, prepare_publication_stderr(), cli=cli)
+        )
         publish_render(
             root, gallery, scratch, preview_paths, staged_records,
             lock_descriptor=lock_descriptor, full_render=full_render, provenance_issue=provenance_issue,

@@ -40,7 +40,7 @@ RENDER_LOCK_RESTORE_INSTRUCTIONS = (
     "Wait for all gallery renders to exit, restore it from the checkout, then render again"
 )
 # Signals that would stop render between installing stills and recording them in provenance.
-TERMINATION_SIGNALS = frozenset({signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+TERMINATION_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DUPLICATE_TIMESTAMP = object()
 SHADER_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -100,19 +100,46 @@ def close_output(target, path):
 
 
 @contextmanager
-def holding_termination_signals():
-    # Render is single-threaded, so blocking these signals in this thread holds them for the process.
-    previous = signal.pthread_sigmask(signal.SIG_BLOCK, TERMINATION_SIGNALS)
+def defer_render_signals(pending, *, cli):
+    dispositions = {}
+
+    def remember(signum, frame):
+        pending.setdefault(signum, frame)
+
+    def restore(signum, previous):
+        if cli and signum == signal.SIGINT and signum in pending and previous is signal.default_int_handler:
+            # Exit by SIGINT without letting a traceback block on a full stderr pipe.
+            previous = signal.SIG_DFL
+        dispositions[signum] = previous
+        signal.signal(signum, previous)
+
     try:
-        yield
-        if signal.sigpending() & TERMINATION_SIGNALS:
-            print(
-                f"Finished installing gallery stills and {PROVENANCE_PATH} before handling the stop signal",
-                flush=True,
-            )
+        with ExitStack() as handlers:
+            def start():
+                # A process-wide handler also catches signals delivered to another thread.
+                for signum in TERMINATION_SIGNALS:
+                    previous = signal.getsignal(signum)
+                    if previous is None or previous == signal.SIG_IGN:
+                        continue
+                    handlers.callback(restore, signum, previous)
+                    signal.signal(signum, remember)
+
+            yield start
     finally:
-        # Restoring the mask delivers a held signal here, through whatever handler was installed.
-        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        for signum, frame in pending.items():
+            disposition = dispositions[signum]
+            if disposition == signal.SIG_DFL:
+                os.kill(os.getpid(), signum)
+            else:
+                disposition(signum, frame)
+
+
+def report_publication_warnings(warnings, pending_stops):
+    if pending_stops:
+        return
+    for message in warnings:
+        with suppress(OSError, ValueError):
+            warn(message)
 
 
 def read_json(root, path, *, object_pairs_hook=None, parse_int=int, parent_fd=None):
@@ -300,7 +327,7 @@ def check_render_lock(gallery, descriptor):
         fcntl.flock(descriptor, fcntl.LOCK_UN)
 
 
-def read_render_provenance(root, gallery, *, full_render, reported=None):
+def read_render_provenance(root, gallery, *, full_render, report_warning, reported=None):
     """Return the provenance records and, for a full render, why they must be rebuilt.
 
     Warn about that reason unless it matches the reason already reported.
@@ -317,26 +344,26 @@ def read_render_provenance(root, gallery, *, full_render, reported=None):
             ) from error
         issue = str(error)
         if issue != reported:
-            warn(f"{issue}. Rebuilding preview provenance with a full render.")
+            report_warning(f"{issue}. Rebuilding preview provenance with a full render.")
         return {}, issue
 
 
-def remove_staged_provenance(gallery, name, *, report=True):
+def remove_staged_provenance(gallery, name, report_warning=None):
     try:
         os.unlink(name, dir_fd=gallery)
     except FileNotFoundError:
         pass
     except OSError as error:
-        if report:
-            warn(f"Could not remove temporary provenance file {PROVENANCE_PATH.with_name(name)}: {error}")
+        if report_warning is not None:
+            report_warning(f"Could not remove temporary provenance file {PROVENANCE_PATH.with_name(name)}: {error}")
 
 
-def reserve_render_provenance(gallery, cleanup):
+def reserve_render_provenance(gallery, cleanup, report_warning):
     name = f".{PROVENANCE_PATH.name}.{token_hex(8)}.tmp"
 
     def open_relative(path, flags):
         descriptor = os.open(path, flags | os.O_NOFOLLOW, 0o666, dir_fd=gallery)
-        cleanup.callback(remove_staged_provenance, gallery, name)
+        cleanup.callback(remove_staged_provenance, gallery, name, report_warning)
         return descriptor
 
     with file_io(PROVENANCE_PATH.with_name(name)):
@@ -344,8 +371,8 @@ def reserve_render_provenance(gallery, cleanup):
     return name, target
 
 
-def stage_render_provenance(gallery, cleanup, provenance):
-    name, target = reserve_render_provenance(gallery, cleanup)
+def stage_render_provenance(gallery, cleanup, provenance, report_warning):
+    name, target = reserve_render_provenance(gallery, cleanup, report_warning)
     path = PROVENANCE_PATH.with_name(name)
     with close_output(target, path):
         with file_io(path):
@@ -355,34 +382,38 @@ def stage_render_provenance(gallery, cleanup, provenance):
     return name
 
 
-def install_render_provenance(gallery, staged, lock_descriptor):
+def install_render_provenance(gallery, staged, lock_descriptor, report_warning):
     require_current_render_lock(gallery, lock_descriptor)
-    replace_render_output(staged, gallery, PROVENANCE_PATH, source_directory=gallery)
+    replace_render_output(
+        staged, gallery, PROVENANCE_PATH, source_directory=gallery, report_warning=report_warning,
+    )
     try:
         sync_descriptor(gallery)
     except OSError as error:
-        warn(f"Could not flush {PREVIEW_DIRECTORY.parent}/ to disk after installing {PROVENANCE_PATH}: {error}")
+        report_warning(f"Could not flush {PREVIEW_DIRECTORY.parent}/ to disk after installing {PROVENANCE_PATH}: {error}")
 
 
-def warn_unrecorded_stills(installed, error):
+def warn_unrecorded_stills(installed, error, report_warning):
     if not installed:
         return
     names = ", ".join(str(path) for _, path in installed)
     # Repeating the render also refreshes byte-identical records and keeps a provenance rebuild a full render.
     if isinstance(error, Exception):
-        warn(
+        report_warning(
             f"Installed {names} but could not record them in {PROVENANCE_PATH}: {error}. "
             "Run the same render again after resolving the error."
         )
     else:
-        # Stop signals wait for publication, but another interruption can follow a provenance rename that returned.
-        warn(
+        # A synchronous interruption can also occur after a successful provenance rename.
+        report_warning(
             f"Installed {names}, then render was interrupted. "
             f"{PROVENANCE_PATH} may not record them. Run the same render again."
         )
 
 
-def record_installed_stills(gallery, lock_descriptor, cleanup, previous, staged_records, installed, pending):
+def record_installed_stills(
+    gallery, lock_descriptor, cleanup, previous, staged_records, installed, pending, report_warning,
+):
     # Keep the refreshed records for installed and byte-identical stills.
     completed = dict(staged_records)
     for shader_id, _ in pending:
@@ -390,9 +421,10 @@ def record_installed_stills(gallery, lock_descriptor, cleanup, previous, staged_
     recorded = {**previous, **completed}
     _, failed_path = pending[0]
     try:
-        install_render_provenance(gallery, stage_render_provenance(gallery, cleanup, recorded), lock_descriptor)
+        manifest = stage_render_provenance(gallery, cleanup, recorded, report_warning)
+        install_render_provenance(gallery, manifest, lock_descriptor, report_warning)
     except OSError as error:
-        warn_unrecorded_stills(installed, error)
+        warn_unrecorded_stills(installed, error, report_warning)
         return
 
     invalid = [str(path) for shader_id, path in pending if not valid_provenance_record(previous.get(shader_id))]
@@ -404,7 +436,7 @@ def record_installed_stills(gallery, lock_descriptor, cleanup, previous, staged_
         if len(invalid) < len(pending):
             outcome += " Previous records for the other pending new or changed stills were preserved."
     names = ", ".join(str(path) for _, path in installed)
-    warn(f"Recorded installed stills in {PROVENANCE_PATH}: {names}. {outcome}")
+    report_warning(f"Recorded installed stills in {PROVENANCE_PATH}: {names}. {outcome}")
 
 
 def check_output_writable(directory, path):
@@ -423,19 +455,23 @@ def check_output_writable(directory, path):
 def sync_descriptor(descriptor):
     # On macOS, fsync leaves data in the drive cache, so it can still be lost on power failure.
     full_sync = getattr(fcntl, "F_FULLFSYNC", None)
-    if full_sync is not None:
+    while full_sync is not None:
         try:
             fcntl.fcntl(descriptor, full_sync)
             return
+        except InterruptedError:
+            # Older Python versions can return EINTR after a deferred signal's handler runs.
+            continue
         except OSError as error:
             # Filesystems without F_FULLFSYNC report different unsupported-operation errors.
             # Other errors mean the flush failed, and a later fsync could hide that.
             if error.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY, errno.ENOSYS):
                 raise
+            break
     os.fsync(descriptor)
 
 
-def replace_render_output(staged, directory, path, *, source_directory=None):
+def replace_render_output(staged, directory, path, *, report_warning, source_directory=None):
     try:
         staged_info = os.stat(staged, dir_fd=source_directory, follow_symlinks=False)
         try:
@@ -444,7 +480,7 @@ def replace_render_output(staged, directory, path, *, source_directory=None):
             # A network filesystem can retry a rename that already took effect and report the retry's error.
             if not holds_staged_output(directory, path, staged_info):
                 raise
-            warn(f"{path}: rename reported an error after it took effect: {error}")
+            report_warning(f"{path}: rename reported an error after it took effect: {error}")
     except OSError as error:
         raise OSError(f"{path}: {error}") from error
 
@@ -488,7 +524,7 @@ def check_render_device(scratch_device, gallery, previews):
         )
 
 
-def render(root, index, args):
+def render(root, index, args, *, cli=False):
     indexed = index["shaders"]
     requested = set(args.shader or indexed)
     preview_times = read_preview_times(root, indexed)
@@ -499,13 +535,18 @@ def render(root, index, args):
     preview_paths = {shader_id: PREVIEW_DIRECTORY / f"{shader_id}.webp" for shader_id in shader_ids}
     full_render = len(shader_ids) == len(indexed)
 
+    warnings = []
+    pending_stops = {}
     with ExitStack() as outputs:
+        # ExitStack closes the publication lock and scratch before delivering signals or reporting warnings.
+        outputs.callback(report_publication_warnings, warnings, pending_stops)
+        defer_stops = outputs.enter_context(defer_render_signals(pending_stops, cli=cli))
         gallery = outputs.enter_context(open_input_directory(root, PREVIEW_DIRECTORY.parent))
         with open_render_previews(gallery, missing_ok=True) as previews:
             if previews is not None:
                 for path in preview_paths.values():
                     output_is_link(previews, path)
-            _, provenance_issue = read_render_provenance(root, gallery, full_render=full_render)
+            _, provenance_issue = read_render_provenance(root, gallery, full_render=full_render, report_warning=warn)
             cache = root / ".cache/gallery"
             cache.mkdir(parents=True, exist_ok=True)
             scratch = Path(outputs.enter_context(tempfile.TemporaryDirectory(dir=cache)))
@@ -524,25 +565,28 @@ def render(root, index, args):
         publish_render(
             root, gallery, scratch, preview_paths, staged_records,
             lock_descriptor=lock_descriptor, full_render=full_render, provenance_issue=provenance_issue,
+            defer_stops=defer_stops, report_warning=warnings.append,
         )
 
-    print(f"Rendered {len(shader_ids)} gallery stills in {root / PREVIEW_DIRECTORY}")
+    if not pending_stops:
+        print(f"Rendered {len(shader_ids)} gallery stills in {root / PREVIEW_DIRECTORY}")
 
 
 def publish_render(
-    root, gallery, scratch, preview_paths, staged_records, *, lock_descriptor, full_render, provenance_issue=None,
+    root, gallery, scratch, preview_paths, staged_records, *,
+    lock_descriptor, full_render, defer_stops, report_warning, provenance_issue=None,
 ):
     # Render owns the descriptor until publication and cleanup have finished.
     acquire_render_lock(gallery, lock_descriptor)
     with ExitStack() as outputs:
         # Another render may have published while this one was staging.
         previous, _ = read_render_provenance(
-            root, gallery, full_render=full_render, reported=provenance_issue,
+            root, gallery, full_render=full_render, report_warning=report_warning, reported=provenance_issue,
         )
         previews = outputs.enter_context(open_render_previews(gallery, missing_ok=True))
         scratch_device = scratch.stat().st_dev
         check_render_device(scratch_device, gallery, previews)
-        staged_manifest = stage_render_provenance(gallery, outputs, {**previous, **staged_records})
+        staged_manifest = stage_render_provenance(gallery, outputs, {**previous, **staged_records}, report_warning)
 
         if previews is None:
             try:
@@ -560,31 +604,30 @@ def publish_render(
         ]
         # Stills installed since provenance last matched them.
         unrecorded = []
-        # A stop signal waits until stills and provenance agree. Waiting for the lock stays interruptible.
-        with holding_termination_signals():
-            try:
-                for entry in changed:
-                    _, path = entry
-                    # Another render may have published on a replacement lock. Our snapshot is no longer safe to write.
-                    require_current_render_lock(gallery, lock_descriptor)
-                    try:
-                        replace_render_output(scratch / path.name, previews, path)
-                    except OSError:
-                        if unrecorded:
-                            # Free the obsolete manifest's space. The cleanup callback reports a file left behind.
-                            remove_staged_provenance(gallery, staged_manifest, report=False)
-                            record_installed_stills(
-                                gallery, lock_descriptor, outputs, previous, staged_records,
-                                unrecorded, changed[len(unrecorded):],
-                            )
-                            # record_installed_stills reports its own outcome, including failure.
-                            unrecorded = []
-                        raise
-                    unrecorded.append(entry)
-                install_render_provenance(gallery, staged_manifest, lock_descriptor)
-            except BaseException as error:
-                warn_unrecorded_stills(unrecorded, error)
-                raise
+        defer_stops()
+        try:
+            for entry in changed:
+                _, path = entry
+                # Another render may have published on a replacement lock. Our snapshot is no longer safe to write.
+                require_current_render_lock(gallery, lock_descriptor)
+                try:
+                    replace_render_output(scratch / path.name, previews, path, report_warning=report_warning)
+                except OSError:
+                    if unrecorded:
+                        # Free the obsolete manifest's space. The cleanup callback reports a file left behind.
+                        remove_staged_provenance(gallery, staged_manifest)
+                        record_installed_stills(
+                            gallery, lock_descriptor, outputs, previous, staged_records,
+                            unrecorded, changed[len(unrecorded):], report_warning,
+                        )
+                        # record_installed_stills reports its own outcome, including failure.
+                        unrecorded = []
+                    raise
+                unrecorded.append(entry)
+            install_render_provenance(gallery, staged_manifest, lock_descriptor, report_warning)
+        except BaseException as error:
+            warn_unrecorded_stills(unrecorded, error, report_warning)
+            raise
 
 
 def stage_render(root, shader_ids, preview_times, provenance, scratch):
@@ -1202,7 +1245,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     try:
         if args.command == "render":
-            render(root, read_gallery_index(root), args)
+            render(root, read_gallery_index(root), args, cli=True)
         else:
             build(root, checker_artifact=args.checker_artifact)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

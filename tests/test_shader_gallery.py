@@ -898,7 +898,7 @@ class RenderRecoveryTests(unittest.TestCase):
         signal_mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
         self.addCleanup(lambda: self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []), signal_mask))
 
-    def run_render(self, selected=None, *, omit_source=False, during_native=None, stderr=None, cli=False):
+    def run_render(self, selected=None, *, omit_source=False, during_native=None, stderr=None):
         def fake_run(command, *, check):
             if during_native is not None:
                 during_native()
@@ -918,7 +918,7 @@ class RenderRecoveryTests(unittest.TestCase):
         with mock.patch.object(GALLERY["shutil"], "which", side_effect=lambda name: f"/test/{name}"):
             with mock.patch.object(GALLERY["subprocess"], "run", self.native):
                 with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                    self.render(self.root, self.index, SimpleNamespace(shader=selected), cli=cli)
+                    self.render(self.root, self.index, SimpleNamespace(shader=selected))
 
     @contextlib.contextmanager
     def simulate_link_outputs(self, *paths):
@@ -1868,30 +1868,6 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         self.assertCountEqual(events, ["SIGINT", "SIGTERM"])
         self.assert_provenance_rebuilt()
 
-    def test_cli_exits_by_a_sigint_that_arrives_while_handlers_are_restored(self):
-        original_signal = signal.signal
-        self.addCleanup(original_signal, signal.SIGINT, original_signal(signal.SIGINT, signal.default_int_handler))
-        kills = []
-
-        def set_handler(signum, handler):
-            if signum == signal.SIGINT and handler is signal.default_int_handler:
-                # signal.signal runs a SIGINT that has just arrived through the handler it is replacing.
-                signal.getsignal(signum)(signum, None)
-            return original_signal(signum, handler)
-
-        def kill(pid, signum):
-            kills.append((pid, signum, signal.getsignal(signum)))
-
-        with mock.patch.object(signal, "signal", set_handler), mock.patch.object(os, "kill", kill):
-            try:
-                self.run_render(cli=True)
-            except KeyboardInterrupt:
-                self.fail("the CLI raised KeyboardInterrupt instead of exiting by SIGINT")
-
-        self.assertEqual(kills, [(os.getpid(), signal.SIGINT, signal.SIG_DFL)])
-        self.assertNotIn("Rendered ", self.stdout.getvalue())
-        self.assert_provenance_rebuilt()
-
     def test_publication_blocks_stop_signals_in_the_main_thread(self):
         # Python does not retry an interrupted rename, stat or unlink, so stop signals must not interrupt them.
         deferred = {
@@ -1968,7 +1944,7 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         self.native.assert_called()
         self.assert_provenance_rebuilt()
 
-    CLI_RENDER_PROBE = """
+    CLI_RENDER_PROBE = r"""
 import errno
 import os
 from pathlib import Path
@@ -1976,6 +1952,7 @@ import runpy
 import signal
 import socket
 import stat
+import subprocess
 import sys
 import threading
 
@@ -1986,6 +1963,33 @@ signal.signal(signum, signal.default_int_handler if signum == signal.SIGINT else
 main = runpy.run_path(path)["main"]
 gallery = main.__globals__
 gallery["__file__"] = str(Path(checkout) / "tools/shader_gallery.py")
+
+if phase == "warning":
+    original_popen = subprocess.Popen
+
+    def pause_warning_writer(command, **kwargs):
+        # Pause in the real child before it writes to the renderer's stderr pipe.
+        fd = control.fileno()
+        pause = f"import os\nos.write({fd}, b'w')\nassert os.read({fd}, 1) == b'g'\n"
+        return original_popen([*command[:-1], pause + command[-1]], pass_fds=(fd,), **kwargs)
+
+    subprocess.Popen = pause_warning_writer
+elif phase.startswith("sigint-handoff"):
+    original_signal = signal.signal
+
+    def send_sigint_during_handoff(received, handler):
+        if received == signal.SIGINT and handler == signal.SIG_DFL:
+            signal.raise_signal(signal.SIGINT)
+        return original_signal(received, handler)
+
+    signal.signal = send_sigint_during_handoff
+elif phase.startswith("mixed-handlers"):
+    def handle_sigterm(received, frame):
+        os.write(1, b"custom SIGTERM handler ran\n")
+        if phase == "mixed-handlers-raising":
+            raise RuntimeError("SIGTERM handler raised")
+
+    signal.signal(signal.SIGTERM, handle_sigterm)
 
 def pause():
     control.sendall(b"r")
@@ -2005,8 +2009,10 @@ def stage(root, shader_ids, preview_times, records, scratch):
         }
 
 gallery["stage_render"] = stage
-if phase in ("rename", "unrecorded", "sync"):
+if phase in ("rename", "unrecorded", "sync", "sigint-handoff-blocked"):
     # While paused, only the worker can receive the parent's process-directed signal.
+    if phase == "sigint-handoff-blocked":
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signum})
     worker_ready = threading.Event()
     worker_exit = threading.Event()
 
@@ -2026,15 +2032,23 @@ if phase in ("rename", "unrecorded", "sync"):
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
-if phase in ("rename", "unrecorded"):
+if phase in ("rename", "unrecorded", "warning") or phase.startswith(("sigint-handoff", "mixed-handlers")):
     original_replace = os.replace
 
     def replace(source, destination, **kwargs):
-        if phase == "unrecorded" and destination == "preview-provenance.json":
+        if phase in ("unrecorded", "warning") and destination == "preview-provenance.json":
             raise OSError(errno.EIO, "I/O error", source)
         original_replace(source, destination, **kwargs)
         if destination == "aurora.webp":
-            pause_publication()
+            if phase == "sigint-handoff-repeat":
+                signal.raise_signal(signal.SIGINT)
+            elif phase.startswith("mixed-handlers"):
+                signal.raise_signal(signal.SIGTERM)
+                signal.raise_signal(signal.SIGHUP)
+            if phase in ("rename", "unrecorded"):
+                pause_publication()
+            else:
+                pause()
 
     os.replace = replace
 elif phase == "recover":
@@ -2070,9 +2084,21 @@ sys.argv = [path, "render"]
 main()
 """
 
+    @staticmethod
+    def fill_output_pipe(writer):
+        previous = os.get_blocking(writer)
+        os.set_blocking(writer, False)
+        try:
+            for chunk in (b"x" * 4096, b"x"):
+                with contextlib.suppress(BlockingIOError):
+                    while True:
+                        os.write(writer, chunk)
+        finally:
+            os.set_blocking(writer, previous)
+
     @contextlib.contextmanager
-    def paused_render_cli(self, phase, signum, *, full_output=False, stderr=None):
-        """Run the CLI until it pauses at phase. stderr "pipe" captures it, and "closed" has no reader."""
+    def paused_render_cli(self, phase, signum, *, full_output=False, capture_stdout=False, stderr=None):
+        """Run the CLI until it pauses. Stderr can be a descriptor, "pipe", "closed" or "absent"."""
         (self.root / "index.json").write_text(
             json.dumps({**self.index, "defaultShaderID": self.index["shaders"][0]}), encoding="utf-8",
         )
@@ -2086,13 +2112,8 @@ main()
                 reader, output = os.pipe()
                 connections.callback(os.close, reader)
                 connections.callback(os.close, output)
-                os.set_blocking(output, False)
-                for chunk in (b"x" * 4096, b"x"):
-                    with contextlib.suppress(BlockingIOError):
-                        while True:
-                            os.write(output, chunk)
-                os.set_blocking(output, True)
-            error_output = output
+                self.fill_output_pipe(output)
+            error_output = stderr if isinstance(stderr, int) else output
             if stderr == "pipe":
                 error_output = subprocess.PIPE
             elif stderr == "closed":
@@ -2100,12 +2121,20 @@ main()
                 os.close(reader)
                 connections.callback(os.close, error_output)
 
+            command = [
+                sys.executable, "-I", "-B", "-c", self.CLI_RENDER_PROBE,
+                str(ROOT / "tools/shader_gallery.py"), str(self.root), str(child.fileno()), phase, str(int(signum)),
+            ]
+            if stderr == "absent":
+                # CPython must see fd 2 closed at startup to initialize sys.stderr to None.
+                command = [
+                    sys.executable, "-I", "-B", "-c",
+                    "import os, sys\nos.close(2)\nos.execv(sys.executable, sys.argv[1:])",
+                    *command,
+                ]
             process = subprocess.Popen(
-                [
-                    sys.executable, "-I", "-B", "-c", self.CLI_RENDER_PROBE,
-                    str(ROOT / "tools/shader_gallery.py"), str(self.root), str(child.fileno()), phase, str(int(signum)),
-                ],
-                pass_fds=(child.fileno(),), stdout=output, stderr=error_output,
+                command, pass_fds=(child.fileno(),),
+                stdout=subprocess.PIPE if capture_stdout else output, stderr=error_output,
             )
             child.close()
             try:
@@ -2117,6 +2146,8 @@ main()
                 process.wait(timeout=5)
                 if process.stderr is not None:
                     process.stderr.close()
+                if process.stdout is not None:
+                    process.stdout.close()
 
     def test_cli_finishes_publication_before_stopping_with_full_output_pipes(self):
         for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -2203,6 +2234,69 @@ main()
             self.assertEqual(process.wait(timeout=5), 0)
         self.assert_provenance_rebuilt()
         self.assertFalse(self.temporary_outputs())
+
+    def test_cli_succeeds_with_stderr_descriptor_absent_at_startup(self):
+        # Corrupt initial provenance warns before native work, and the recovered rename warns after publication.
+        with self.paused_render_cli(
+            "recover", signal.SIGINT, capture_stdout=True, stderr="absent",
+        ) as (process, control):
+            control.sendall(b"g")
+            self.assertEqual(process.wait(timeout=5), 0)
+            self.assertEqual(process.stdout.read().decode().splitlines(), [
+                f"Rendered {len(self.index['shaders'])} gallery stills in {self.preview.parent.resolve()}",
+            ])
+        self.assert_provenance_rebuilt()
+        self.assertFalse(self.temporary_outputs())
+
+    def test_cli_stops_when_a_competing_writer_fills_stderr(self):
+        for already_pending in (False, True):
+            with self.subTest(already_pending=already_pending), contextlib.ExitStack() as pipe:
+                self.prepare_partial_install()
+                reader, writer = os.pipe()
+                pipe.callback(os.close, reader)
+                pipe.callback(os.close, writer)
+                with self.paused_render_cli("warning", signal.SIGTERM, stderr=writer) as (process, control):
+                    if already_pending:
+                        process.send_signal(signal.SIGTERM)
+                    control.sendall(b"g")
+                    self.assertEqual(control.recv(1), b"w")
+                    self.assertTrue(os.get_blocking(writer))
+                    self.fill_output_pipe(writer)
+                    if not already_pending:
+                        process.send_signal(signal.SIGTERM)
+                    control.sendall(b"g")
+                    # Leave the pipe full until after exit. Allow scheduling overhead on CI.
+                    self.assertEqual(process.wait(timeout=2.5), -signal.SIGTERM)
+                    self.assertTrue(os.get_blocking(writer))
+                self.assertFalse(self.temporary_outputs())
+                self.assertEqual(list((self.root / ".cache/gallery").iterdir()), [])
+                probe = self.probe_lock()
+                self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    def test_cli_exits_by_first_or_repeated_sigint_during_handoff(self):
+        for phase in ("sigint-handoff-first", "sigint-handoff-repeat", "sigint-handoff-blocked"):
+            with self.subTest(phase=phase):
+                self.prepare_partial_install()
+                with self.paused_render_cli(phase, signal.SIGINT, full_output=True) as (process, control):
+                    if phase == "sigint-handoff-blocked":
+                        process.send_signal(signal.SIGINT)
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            process.wait(timeout=0.1)
+                    control.sendall(b"g")
+                    self.assertEqual(process.wait(timeout=2.5), -signal.SIGINT)
+                self.assert_provenance_rebuilt()
+                self.assertFalse(self.temporary_outputs())
+
+    def test_cli_delivers_callable_before_fatal_default(self):
+        for phase in ("mixed-handlers", "mixed-handlers-raising"):
+            with self.subTest(phase=phase):
+                self.prepare_partial_install()
+                with self.paused_render_cli(phase, signal.SIGHUP, capture_stdout=True) as (process, control):
+                    control.sendall(b"g")
+                    self.assertEqual(process.wait(timeout=5), -signal.SIGHUP)
+                    self.assertEqual(process.stdout.read(), b"custom SIGTERM handler ran\n")
+                self.assert_provenance_rebuilt()
+                self.assertFalse(self.temporary_outputs())
 
     def test_rename_reporting_an_error_after_taking_effect_continues(self):
         original_replace = os.replace

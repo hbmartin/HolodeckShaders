@@ -8,13 +8,13 @@ import errno
 import fcntl
 import hashlib
 import html
+import io
 import json
 import os
 from pathlib import Path
 import re
 import reprlib
 from secrets import token_hex
-import select
 import selectors
 import shutil
 import signal
@@ -35,7 +35,7 @@ STEP_SUMMARY_LIMIT = 1024 * 1024
 CHECKER_SUMMARY_LIMIT = 2 * 1024
 CHECKER_SUMMARY_HEAD = 512
 CHECKER_TIMEOUT = 30
-# Seconds render spends reporting publication warnings before acting on a deferred stop signal.
+# Seconds allowed for warning output while render holds stop signals.
 STOP_WARNING_TIMEOUT = 1
 WARNING_PREFIX = "shader gallery warning: "
 PREVIEW_DIRECTORY = Path("gallery/previews")
@@ -111,97 +111,125 @@ def defer_render_signals(pending, warnings, *, cli):
         # Only the main thread can install signal handlers. Fail before native work, not at publication.
         raise ValueError("render must run in the main thread so it can defer stop signals during publication")
     dispositions = {}
+    previous_mask = None
 
     def remember(signum, frame):
         pending.setdefault(signum, frame)
 
-    def restore(signum, previous):
-        dispositions[signum] = previous
-        signal.signal(signum, previous)
+    def start():
+        nonlocal previous_mask
+        # A process-wide handler also catches signals delivered to another thread.
+        for signum in TERMINATION_SIGNALS:
+            previous = signal.getsignal(signum)
+            if previous is None or previous == signal.SIG_IGN:
+                continue
+            dispositions[signum] = previous
+            signal.signal(signum, remember)
+        # Python does not retry every filesystem call that a stop signal could interrupt.
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, dispositions)
 
     try:
-        with ExitStack() as handlers:
-            def start():
-                installed = []
-                # A process-wide handler also catches signals delivered to another thread.
-                for signum in TERMINATION_SIGNALS:
-                    previous = signal.getsignal(signum)
-                    if previous is None or previous == signal.SIG_IGN:
-                        continue
-                    handlers.callback(restore, signum, previous)
-                    signal.signal(signum, remember)
-                    installed.append(signum)
-                # Blocking them here keeps them from interrupting this thread's filesystem calls,
-                # which Python does not retry. Restoring the mask, before the handlers, runs remember for held signals.
-                previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, installed)
-                handlers.callback(signal.pthread_sigmask, signal.SIG_SETMASK, previous_mask)
-
-            yield start
+        yield start
     finally:
         try:
-            report_publication_warnings(warnings, stopping=bool(pending))
+            if previous_mask is not None:
+                # Collect any signals pending in the kernel, and keep collecting during warning output.
+                signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+            report_publication_warnings(warnings, bounded=previous_mask is not None)
         finally:
             deliver_render_signals(pending, dispositions, cli=cli)
 
 
 def deliver_render_signals(pending, dispositions, *, cli):
-    def deliver(signum, frame):
-        disposition = dispositions[signum]
-        # Decide only after every handler is restored: a signal can arrive while its handler is being restored.
-        if cli and signum == signal.SIGINT and disposition is signal.default_int_handler:
-            # Exit by SIGINT without letting a traceback block on a full stderr pipe.
-            signal.signal(signum, signal.SIG_DFL)
-            disposition = signal.SIG_DFL
-        if disposition == signal.SIG_DFL:
-            os.kill(os.getpid(), signum)
-        else:
-            disposition(signum, frame)
+    cli_sigint = cli and dispositions.get(signal.SIGINT) is signal.default_int_handler
+    fatal = {signum for signum, handler in dispositions.items() if handler == signal.SIG_DFL}
+    if cli_sigint:
+        fatal.add(signal.SIGINT)
 
-    # ExitStack delivers every held signal even when a handler raises, and chains the exceptions.
+    # Replay every callable handler, even when one raises. A fatal default must run last.
     with ExitStack() as delivery:
-        for signum, frame in reversed(list(pending.items())):
-            delivery.callback(deliver, signum, frame)
+        delivery.callback(deliver_fatal_render_signal, pending, fatal, cli_sigint=cli_sigint)
+        try:
+            with ExitStack() as restore:
+                for signum, handler in dispositions.items():
+                    if signum not in fatal:
+                        restore.callback(signal.signal, signum, handler)
+        finally:
+            for signum, frame in reversed(list(pending.items())):
+                if signum not in fatal:
+                    delivery.callback(dispositions[signum], signum, frame)
 
 
-def report_publication_warnings(warnings, *, stopping):
-    if not stopping:
+def deliver_fatal_render_signal(pending, fatal, *, cli_sigint):
+    if not fatal:
+        return
+    try:
+        # Any fatal signal queued on this thread during the handoff takes effect when unmasked.
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, fatal)
+        try:
+            for signum in TERMINATION_SIGNALS:
+                if signum in fatal:
+                    # CLI SIGINT goes straight from the collector to native termination, without a traceback.
+                    signal.signal(signum, signal.SIG_DFL)
+            signum = next((signum for signum in pending if signum in fatal), None)
+            if signum is not None:
+                # Deliver on this thread before restoring Python's SIGINT handler. A process-directed
+                # signal could reach another thread after the restore.
+                signal.raise_signal(signum)
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signum})
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+    finally:
+        if cli_sigint:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
+def report_publication_warnings(warnings, *, bounded):
+    stderr = sys.stderr
+    if not warnings or stderr is None:
+        return
+    if not bounded or type(stderr) is io.StringIO:
         for message in warnings:
             warn_quietly(message)
         return
-    # A full stderr pipe must not delay a stop signal for long.
+
+    # A shared pipe can fill after it reports readiness. Only the child can block on stderr.
     deadline = monotonic() + STOP_WARNING_TIMEOUT
-    for message in warnings:
-        if not warn_before(message, deadline):
-            return
+    with suppress(AttributeError, LookupError, OSError, ValueError, subprocess.TimeoutExpired):
+        descriptor = stderr.fileno()
+        encoding = getattr(stderr, "encoding", None) or "utf-8"
+        data = "".join(f"{WARNING_PREFIX}{message}\n" for message in warnings).encode(
+            encoding, errors="backslashreplace",
+        )
+        copy_warnings = (
+            "import shutil, sys\n"
+            "shutil.copyfileobj(sys.stdin.buffer, sys.stdout.buffer)\n"
+            "sys.stdout.buffer.flush()"
+        )
+        writer = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", copy_warnings],
+            stdin=subprocess.PIPE, stdout=descriptor, stderr=subprocess.DEVNULL,
+            start_new_session=True, bufsize=0,
+        )
+        try:
+            writer.communicate(data, timeout=max(0, deadline - monotonic()))
+        finally:
+            with suppress(OSError):
+                if writer.poll() is None:
+                    writer.kill()
+            with suppress(OSError):
+                writer.stdin.close()
+            if writer.poll() is None:
+                # A stuck kernel write can outlive SIGKILL. Reap the child off the shutdown path.
+                with suppress(RuntimeError):
+                    threading.Thread(target=writer.wait, daemon=True).start()
 
 
 def warn_quietly(message):
     # A failed diagnostic write must not change the outcome of a render.
-    with suppress(OSError, ValueError):
-        warn(message)
-
-
-def warn_before(message, deadline):
-    """Write a warning to stderr unless it stays full until the deadline. Return whether all of it was written."""
-    try:
-        descriptor = sys.stderr.fileno()
-    except (AttributeError, OSError, ValueError):
-        # An in-process stream does not block.
-        warn_quietly(message)
-        return True
-    encoding = getattr(sys.stderr, "encoding", None) or "utf-8"
-    data = f"{WARNING_PREFIX}{message}\n".encode(encoding, errors="backslashreplace")
-    try:
-        while data:
-            remaining = deadline - monotonic()
-            if remaining <= 0 or not select.select([], [descriptor], [], remaining)[1]:
-                return False
-            # A pipe reports ready with at least PIPE_BUF bytes free, so this write does not block.
-            # Setting O_NONBLOCK instead would also affect other processes that share this stderr.
-            data = data[os.write(descriptor, data[:select.PIPE_BUF]):]
-    except (OSError, ValueError):
-        return False
-    return True
+    if sys.stderr is not None:
+        with suppress(OSError, ValueError):
+            warn(message)
 
 
 def read_json(root, path, *, object_pairs_hook=None, parse_int=int, parent_fd=None):
@@ -1299,14 +1327,22 @@ def build_site(root, index, build_warning, checker_artifact):
 def discard_unwritable_stderr():
     # Render ignores failed warning writes, but their text stays buffered. Without this,
     # the failed flush at exit would turn a successful render into exit status 120.
+    stderr = sys.stderr
+    if stderr is None:
+        return
     try:
-        sys.stderr.flush()
+        stderr.flush()
+    except ValueError:
+        return
     except OSError:
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        try:
-            os.dup2(devnull, sys.stderr.fileno())
-        finally:
-            os.close(devnull)
+        with suppress(AttributeError, OSError, ValueError):
+            descriptor = stderr.fileno()
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            if devnull != descriptor:
+                try:
+                    os.dup2(devnull, descriptor)
+                finally:
+                    os.close(devnull)
 
 
 def main():

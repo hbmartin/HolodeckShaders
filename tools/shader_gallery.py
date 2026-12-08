@@ -138,13 +138,29 @@ def defer_render_signals(pending, warnings, warning_output, *, cli):
     dispositions = {}
     previous_mask = None
     delivered = False
+    replaying_callables = {}
+    late_callables = None
 
     def remember(signum, frame):
-        if delivered:
+        queue = late_callables if signum in replaying_callables else pending
+        if delivered or queue is None:
             # Render could not put the original handler back. Act on the signal as that handler would.
             forward_render_signal(signum, frame, dispositions[signum])
         else:
-            pending.setdefault(signum, frame)
+            queue.setdefault(signum, frame)
+
+    @contextmanager
+    def collect_during_replay(handlers):
+        nonlocal replaying_callables, late_callables
+        collected = late_callables = {}
+        try:
+            # The first replay batch is now fixed. Collect any later callable signals separately.
+            replaying_callables = handlers
+            yield
+        finally:
+            # Forward new arrivals before draining this last batch so nothing can be left in it.
+            late_callables = None
+            replay_render_handlers(collected, handlers)
 
     def start():
         nonlocal previous_mask
@@ -183,33 +199,38 @@ def defer_render_signals(pending, warnings, warning_output, *, cli):
                     reported = report_publication_warnings(warnings, pending, warning_output, deadline=deadline)
         finally:
             try:
-                deliver_render_signals(pending, dispositions, cli=cli)
+                deliver_render_signals(pending, dispositions, collect_during_replay, cli=cli)
             finally:
                 delivered = True
-        # A fallback may block, so it runs only with the original handlers back in place. Any held
-        # stop reached a handler that returned: a fatal default or a raising handler ends render first.
-        if not reported:
+        # A blocking write could strand a caller after its stop handler has returned.
+        if not reported and not pending:
             write_warnings_directly(warnings)
 
 
-def deliver_render_signals(pending, dispositions, *, cli):
+def deliver_render_signals(pending, dispositions, collect_during_replay, *, cli):
     cli_sigint = cli and dispositions.get(signal.SIGINT) is signal.default_int_handler
     fatal = {signum for signum, handler in dispositions.items() if handler == signal.SIG_DFL}
     if cli_sigint:
         fatal.add(signal.SIGINT)
+    callables = {signum: handler for signum, handler in dispositions.items() if signum not in fatal}
 
     # Replay every callable handler, even when one raises. A fatal default must run last.
     with ExitStack() as delivery:
         delivery.callback(deliver_fatal_render_signal, pending, fatal, cli_sigint=cli_sigint)
         try:
             with ExitStack() as restore:
-                for signum, handler in dispositions.items():
-                    if signum not in fatal:
-                        restore.callback(set_signal_handler, signum, handler)
+                for signum, handler in callables.items():
+                    restore.callback(set_signal_handler, signum, handler)
         finally:
-            for signum, frame in reversed(list(pending.items())):
-                if signum not in fatal:
-                    delivery.callback(dispositions[signum], signum, frame)
+            with collect_during_replay(callables):
+                replay_render_handlers(pending, callables)
+
+
+def replay_render_handlers(pending, handlers):
+    with ExitStack() as replay:
+        for signum, frame in reversed(list(pending.items())):
+            if signum in handlers:
+                replay.callback(handlers[signum], signum, frame)
 
 
 def deliver_fatal_render_signal(pending, fatal, *, cli_sigint):
@@ -1544,22 +1565,22 @@ def main():
     build_command.add_argument("--checker-artifact", type=Path, help="use a prepared checker that matches the lock")
     args = parser.parse_args()
 
-    root = Path(__file__).resolve().parents[1]
     try:
-        reopen_closed_standard_descriptors()
-        if args.command == "render":
-            try:
+        root = Path(__file__).resolve().parents[1]
+        try:
+            reopen_closed_standard_descriptors()
+            if args.command == "render":
                 render(root, read_gallery_index(root), args, cli=True)
                 discard_unwritable_stderr()
-            except KeyboardInterrupt:
-                # Exit by SIGINT as Python would, but skip the traceback and the final flush of
-                # stderr, which could block on a full pipe.
-                terminate_by_signal(signal.SIGINT)
-                raise
-        else:
-            build(root, checker_artifact=args.checker_artifact)
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        parser.exit(1, f"shader gallery: {error}\n")
+            else:
+                build(root, checker_artifact=args.checker_artifact)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            parser.exit(1, f"shader gallery: {error}\n")
+    except KeyboardInterrupt:
+        if args.command == "render":
+            # Skip the traceback and final flush of stderr, which could block on a full pipe.
+            terminate_by_signal(signal.SIGINT)
+        raise
 
 
 if __name__ == "__main__":

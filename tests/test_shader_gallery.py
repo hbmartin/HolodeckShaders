@@ -2013,44 +2013,6 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         ), warnings)
         self.assertFalse(self.temporary_outputs())
 
-    def test_publication_warnings_follow_a_held_stop_whose_handler_returns(self):
-        class DescriptorlessStderr(io.TextIOBase):
-            def __init__(self):
-                super().__init__()
-                self.text = []
-
-            def write(self, text):
-                self.text.append(text)
-                return len(text)
-
-        failure = OSError(errno.EAGAIN, "Resource temporarily unavailable")
-        for fallback in ("spawn", "descriptorless"):
-            with self.subTest(fallback=fallback), contextlib.ExitStack() as stack:
-                self.prepare_partial_install()
-                delivered = []
-
-                def handler(signum, frame):
-                    # A host can note the stop and act on it after render returns.
-                    delivered.append(signum)
-
-                stack.callback(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, handler))
-                if fallback == "spawn":
-                    stderr = stack.enter_context(tempfile.TemporaryFile("w+", encoding="utf-8"))
-                    stack.enter_context(mock.patch.object(subprocess, "Popen", side_effect=failure))
-                else:
-                    stderr = DescriptorlessStderr()
-                with self.recovered_preview_rename(stop=signal.SIGTERM):
-                    self.run_render(stderr=stderr)
-
-                if fallback == "spawn":
-                    stderr.seek(0)
-                    output = stderr.read()
-                else:
-                    output = "".join(stderr.text)
-                self.assertEqual(delivered, [signal.SIGTERM])
-                self.assertIn(self.RECOVERED_WARNING, output)
-                self.assert_provenance_rebuilt()
-
     def test_publication_warnings_keep_the_writer_after_a_failed_flush(self):
         class FlakyFlush(io.TextIOWrapper):
             failed = False
@@ -2079,28 +2041,36 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         self.assert_provenance_rebuilt()
 
     def test_stop_signals_reach_their_handler_when_a_restore_fails(self):
+        self.prepare_partial_install()
         original_signal = signal.signal
         delivered = []
 
-        def handler(signum, frame):
+        def handle_term(signum, frame):
             delivered.append(signum)
 
+        def handle_int(signum, frame):
+            delivered.append(signum)
+            # This arrives while another held callable is being replayed.
+            signal.raise_signal(signal.SIGTERM)
+
         # Cleanups run in reverse, so this runs before setUp checks that the stop handlers are unchanged.
-        self.addCleanup(original_signal, signal.SIGTERM, original_signal(signal.SIGTERM, handler))
+        self.addCleanup(original_signal, signal.SIGTERM, original_signal(signal.SIGTERM, handle_term))
+        self.addCleanup(original_signal, signal.SIGINT, original_signal(signal.SIGINT, handle_int))
 
         def set_handler(signum, disposition):
-            if (signum, disposition) == (signal.SIGTERM, handler):
+            if (signum, disposition) == (signal.SIGTERM, handle_term):
                 raise RuntimeError("restore refused")
             return original_signal(signum, disposition)
 
-        with mock.patch.object(signal, "signal", set_handler):
+        with mock.patch.object(signal, "signal", set_handler), self.recovered_preview_rename(stop=signal.SIGINT):
             with self.assertRaisesRegex(RuntimeError, "restore refused"):
                 self.run_render()
+        self.assertEqual(delivered, [signal.SIGINT, signal.SIGTERM])
 
         # Render's collector is still installed, so a later stop has to pass through it.
-        self.assertIsNot(signal.getsignal(signal.SIGTERM), handler)
+        self.assertIsNot(signal.getsignal(signal.SIGTERM), handle_term)
         signal.raise_signal(signal.SIGTERM)
-        self.assertEqual(delivered, [signal.SIGTERM])
+        self.assertEqual(delivered, [signal.SIGINT, signal.SIGTERM, signal.SIGTERM])
         self.assert_provenance_rebuilt()
 
     def test_fatal_handoff_restores_stop_handlers_when_a_signal_handler_raises(self):
@@ -2251,6 +2221,7 @@ else:
         self.assert_provenance_rebuilt()
 
     CLI_RENDER_PROBE = r"""
+import argparse
 import errno
 import io
 import os
@@ -2270,6 +2241,7 @@ signal.signal(signum, signal.default_int_handler if signum == signal.SIGINT else
 main = runpy.run_path(path)["main"]
 gallery = main.__globals__
 gallery["__file__"] = str(Path(checkout) / "tools/shader_gallery.py")
+returning_stop = phase.startswith("warning-fallback-returning-")
 
 if phase in ("warning-buffered", "flush-blocked"):
     sys.stderr = open(2, "w", encoding="utf-8", closefd=False)
@@ -2284,7 +2256,12 @@ if phase in ("warning-buffered", "flush-blocked"):
 
         gallery["prepare_publication_stderr"] = prepare_after_marker
 elif phase.startswith("warning-fallback-"):
-    if phase == "warning-fallback-spawn":
+    if returning_stop:
+        def handle_sigterm(received, frame):
+            control.sendall(b"s")
+
+        signal.signal(signal.SIGTERM, handle_sigterm)
+    if phase.endswith("-spawn"):
         def reject_warning_writer(*args, **kwargs):
             raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
 
@@ -2306,6 +2283,16 @@ elif phase.startswith("warning-fallback-"):
         original_warn(message)
 
     gallery["warn"] = warn_from_fallback
+elif phase == "render-error":
+    (Path(checkout) / "index.json").write_text("{", encoding="utf-8")
+    original_print_message = argparse.ArgumentParser._print_message
+
+    def announce_error(parser, message, file=None):
+        if message and message.startswith("shader gallery:"):
+            control.sendall(b"e")
+        return original_print_message(parser, message, file)
+
+    argparse.ArgumentParser._print_message = announce_error
 elif phase == "warning-mask-raises":
     def raise_from_handler(received, frame):
         raise RuntimeError("mask restore interrupted")
@@ -2421,7 +2408,8 @@ if phase in (
     original_replace = os.replace
 
     def replace(source, destination, **kwargs):
-        if (phase == "unrecorded" or phase.startswith("warning")) and destination == "preview-provenance.json":
+        fail_provenance = phase == "unrecorded" or (phase.startswith("warning") and not returning_stop)
+        if fail_provenance and destination == "preview-provenance.json":
             raise OSError(errno.EIO, "I/O error", source)
         original_replace(source, destination, **kwargs)
         if destination == "aurora.webp":
@@ -2437,6 +2425,8 @@ if phase in (
                 pause_publication()
             else:
                 pause()
+            if returning_stop:
+                raise FileNotFoundError(errno.ENOENT, "No such file or directory", source)
 
     os.replace = replace
 elif phase == "recover":
@@ -2469,6 +2459,8 @@ elif phase == "lock":
     gallery["wait_for_render_lock"] = wait
 
 sys.argv = [path, "render"]
+if phase == "render-error":
+    pause()
 try:
     main()
 except RuntimeError as error:
@@ -2722,6 +2714,35 @@ except RuntimeError as error:
                                 process.send_signal(signum)
                             self.assertEqual(process.wait(timeout=2.5), -signum)
                         self.assertFalse(self.temporary_outputs())
+
+    def test_cli_warning_fallback_does_not_block_after_a_returning_stop_handler(self):
+        for fallback in ("spawn", "descriptorless"):
+            with self.subTest(fallback=fallback):
+                self.prepare_partial_install()
+                with self.paused_render_cli(
+                    f"warning-fallback-returning-{fallback}", signal.SIGTERM, full_output=True,
+                ) as (process, control):
+                    process.send_signal(signal.SIGTERM)
+                    control.sendall(b"g")
+                    self.assertEqual(control.recv(1), b"s")
+                    self.assertEqual(process.wait(timeout=2.5), 0)
+                self.assert_provenance_rebuilt()
+                self.assertFalse(self.temporary_outputs())
+
+    def test_cli_exits_on_ctrl_c_while_reporting_a_render_error(self):
+        with self.paused_render_cli("render-error", signal.SIGINT, full_output=True) as (process, control):
+            control.sendall(b"g")
+            self.assertEqual(control.recv(1), b"e")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                process.wait(timeout=0.1)
+            process.send_signal(signal.SIGINT)
+            self.assertEqual(process.wait(timeout=2.5), -signal.SIGINT)
+
+        with self.paused_render_cli("render-error", signal.SIGINT, stderr="pipe") as (process, control):
+            control.sendall(b"g")
+            self.assertEqual(control.recv(1), b"e")
+            self.assertEqual(process.wait(timeout=2.5), 1)
+            self.assertIn(b"shader gallery: index.json:", process.stderr.read())
 
     def test_cli_exits_on_ctrl_c_while_flushing_buffered_stderr_before_publication(self):
         self.prepare_partial_install()

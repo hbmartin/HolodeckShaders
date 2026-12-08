@@ -173,7 +173,10 @@ def deliver_fatal_render_signal(pending, fatal, *, cli_sigint):
                     signal.signal(signum, signal.SIG_DFL)
             signum = next((signum for signum in pending if signum in fatal), None)
             if signum is not None:
-                os.kill(os.getpid(), signum)
+                # Deliver on this thread before restoring Python's SIGINT handler. A process-directed
+                # signal could reach another thread after the restore.
+                signal.raise_signal(signum)
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signum})
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
     finally:

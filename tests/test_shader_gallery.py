@@ -2009,8 +2009,10 @@ def stage(root, shader_ids, preview_times, records, scratch):
         }
 
 gallery["stage_render"] = stage
-if phase in ("rename", "unrecorded", "sync"):
+if phase in ("rename", "unrecorded", "sync", "sigint-handoff-blocked"):
     # While paused, only the worker can receive the parent's process-directed signal.
+    if phase == "sigint-handoff-blocked":
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signum})
     worker_ready = threading.Event()
     worker_exit = threading.Event()
 
@@ -2272,10 +2274,14 @@ main()
                 self.assertEqual(probe.returncode, 0, probe.stderr)
 
     def test_cli_exits_by_first_or_repeated_sigint_during_handoff(self):
-        for phase in ("sigint-handoff-first", "sigint-handoff-repeat"):
+        for phase in ("sigint-handoff-first", "sigint-handoff-repeat", "sigint-handoff-blocked"):
             with self.subTest(phase=phase):
                 self.prepare_partial_install()
                 with self.paused_render_cli(phase, signal.SIGINT, full_output=True) as (process, control):
+                    if phase == "sigint-handoff-blocked":
+                        process.send_signal(signal.SIGINT)
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            process.wait(timeout=0.1)
                     control.sendall(b"g")
                     self.assertEqual(process.wait(timeout=2.5), -signal.SIGINT)
                 self.assert_provenance_rebuilt()

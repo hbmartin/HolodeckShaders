@@ -142,25 +142,37 @@ def defer_render_signals(pending, warnings, warning_output, *, cli):
     late_callables = None
 
     def remember(signum, frame):
-        queue = late_callables if signum in replaying_callables else pending
-        if delivered or queue is None:
+        late = late_callables if signum in replaying_callables else pending
+        if delivered or late is None:
             # Render could not put the original handler back. Act on the signal as that handler would.
             forward_render_signal(signum, frame, dispositions[signum])
-        else:
-            queue.setdefault(signum, frame)
+            return
+        pending.setdefault(signum, frame)
+        # While replaying, the handler runs after those queued, even if its signal is already held.
+        late.setdefault(signum, frame)
 
     @contextmanager
-    def collect_during_replay(handlers):
+    def replay_held_signals(handlers):
+        """Queue callable stops from here on, restore handlers in the body, then run every queued handler."""
         nonlocal replaying_callables, late_callables
-        collected = late_callables = {}
+        queue = late_callables = {}
+        replaying_callables = handlers
+        # Only render's collector receives stops until the body restores handlers, so no handler can
+        # raise while the held signals are copied. Copy a list, as the collector can add to pending.
+        for signum, frame in list(pending.items()):
+            if signum in handlers:
+                queue.setdefault(signum, frame)
         try:
-            # The first replay batch is now fixed. Collect any later callable signals separately.
-            replaying_callables = handlers
             yield
         finally:
-            # Forward new arrivals before draining this last batch so nothing can be left in it.
-            late_callables = None
-            replay_render_handlers(collected, handlers)
+            try:
+                # Stops that arrive meanwhile are queued, so a handler cannot be forwarded and raise first.
+                replay_render_handlers(queue, handlers)
+            finally:
+                # Forward later stops, then run any queued just before the switch. A second exception
+                # on entry to this drain can still skip one; Python cannot close that window.
+                late_callables = None
+                replay_render_handlers(queue, handlers)
 
     def start():
         nonlocal previous_mask
@@ -199,15 +211,16 @@ def defer_render_signals(pending, warnings, warning_output, *, cli):
                     reported = report_publication_warnings(warnings, pending, warning_output, deadline=deadline)
         finally:
             try:
-                deliver_render_signals(pending, dispositions, collect_during_replay, cli=cli)
+                deliver_render_signals(pending, dispositions, replay_held_signals, cli=cli)
             finally:
                 delivered = True
-        # A blocking write could strand a caller after its stop handler has returned.
-        if not reported and not pending:
+        # A stop's handler has returned, and the caller may be waiting to act on it. Write only
+        # where a full reader cannot block the write.
+        if not reported and (not pending or output_cannot_block(sys.stderr)):
             write_warnings_directly(warnings)
 
 
-def deliver_render_signals(pending, dispositions, collect_during_replay, *, cli):
+def deliver_render_signals(pending, dispositions, replay_held_signals, *, cli):
     cli_sigint = cli and dispositions.get(signal.SIGINT) is signal.default_int_handler
     fatal = {signum for signum, handler in dispositions.items() if handler == signal.SIG_DFL}
     if cli_sigint:
@@ -217,20 +230,21 @@ def deliver_render_signals(pending, dispositions, collect_during_replay, *, cli)
     # Replay every callable handler, even when one raises. A fatal default must run last.
     with ExitStack() as delivery:
         delivery.callback(deliver_fatal_render_signal, pending, fatal, cli_sigint=cli_sigint)
-        try:
-            with ExitStack() as restore:
-                for signum, handler in callables.items():
-                    restore.callback(set_signal_handler, signum, handler)
-        finally:
-            with collect_during_replay(callables):
-                replay_render_handlers(pending, callables)
+        with replay_held_signals(callables), ExitStack() as restore:
+            for signum, handler in callables.items():
+                restore.callback(set_signal_handler, signum, handler)
 
 
-def replay_render_handlers(pending, handlers):
-    with ExitStack() as replay:
-        for signum, frame in reversed(list(pending.items())):
-            if signum in handlers:
-                replay.callback(handlers[signum], signum, frame)
+def replay_render_handlers(queue, handlers):
+    """Run and remove each queued handler in arrival order, even when a handler or a new stop raises."""
+    try:
+        while queue:
+            signum = next(iter(queue))
+            # Removed before the call, so a handler that raises does not run again.
+            handlers[signum](signum, queue.pop(signum))
+    finally:
+        if queue:
+            replay_render_handlers(queue, handlers)
 
 
 def deliver_fatal_render_signal(pending, fatal, *, cli_sigint):
@@ -311,16 +325,32 @@ def set_signal_handler(signum, handler):
         raise first_error
 
 
+def in_memory_stream(stream):
+    return (
+        (isinstance(stream, io.StringIO) and stream.write == io.StringIO.write.__get__(stream))
+        or (
+            isinstance(stream, io.TextIOWrapper)
+            and stream.write == io.TextIOWrapper.write.__get__(stream)
+            and type(io.TextIOWrapper.buffer.__get__(stream)) is io.BytesIO
+        )
+    )
+
+
+def output_cannot_block(stream):
+    """Whether writing to stream cannot wait for a reader: it is in memory or a regular file."""
+    if in_memory_stream(stream):
+        return True
+    with suppress(AttributeError, OSError, ValueError):
+        descriptor = stream.fileno()
+        if isinstance(descriptor, int) and descriptor >= 0:
+            return stat.S_ISREG(os.fstat(descriptor).st_mode)
+    # A pipe, socket or terminal can block, and a stream without a descriptor cannot say.
+    return False
+
+
 def prepare_publication_stderr():
     stderr = sys.stderr
-    if (
-        (isinstance(stderr, io.StringIO) and stderr.write == io.StringIO.write.__get__(stderr))
-        or (
-            isinstance(stderr, io.TextIOWrapper)
-            and stderr.write == io.TextIOWrapper.write.__get__(stderr)
-            and type(io.TextIOWrapper.buffer.__get__(stderr)) is io.BytesIO
-        )
-    ):
+    if in_memory_stream(stderr):
         return stderr, None, True
     with suppress(AttributeError, OSError, ValueError):
         descriptor = stderr.fileno()
@@ -1512,19 +1542,18 @@ def build_site(root, index, build_warning, checker_artifact):
     print(f"Built {len(cards)} shader cards in {destination}")
 
 
-def discard_unwritable_stderr():
-    # Render ignores failed warning writes, but their text stays buffered. Without this,
-    # the failed flush at exit would turn a successful render into exit status 120.
-    stderr = sys.stderr
-    if stderr is None:
+def discard_unwritable_output(stream):
+    # Flush while Ctrl-C can still stop a write blocked on a full pipe. Text from a failed write
+    # stays buffered, and its failed flush at exit would make the exit status 120.
+    if stream is None:
         return
     try:
-        stderr.flush()
+        stream.flush()
     except ValueError:
         return
     except OSError:
         with suppress(AttributeError, OSError, ValueError):
-            descriptor = stderr.fileno()
+            descriptor = stream.fileno()
             devnull = os.open(os.devnull, os.O_WRONLY)
             if devnull != descriptor:
                 try:
@@ -1571,11 +1600,19 @@ def main():
             reopen_closed_standard_descriptors()
             if args.command == "render":
                 render(root, read_gallery_index(root), args, cli=True)
-                discard_unwritable_stderr()
+                # The stills are installed, so output that cannot be written does not change the status.
+                discard_unwritable_output(sys.stdout)
+                discard_unwritable_output(sys.stderr)
             else:
                 build(root, checker_artifact=args.checker_artifact)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
-            parser.exit(1, f"shader gallery: {error}\n")
+            try:
+                parser.exit(1, f"shader gallery: {error}\n")
+            except (OSError, SystemExit):
+                # A failed write leaves its text buffered. Newer argparse ignores the error,
+                # and older versions raise it.
+                discard_unwritable_output(sys.stderr)
+                raise SystemExit(1) from None
     except KeyboardInterrupt:
         if args.command == "render":
             # Skip the traceback and final flush of stderr, which could block on a full pipe.

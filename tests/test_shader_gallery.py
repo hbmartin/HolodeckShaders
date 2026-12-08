@@ -2040,6 +2040,61 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         self.assertIn(self.RECOVERED_WARNING, output)
         self.assert_provenance_rebuilt()
 
+    def test_publication_warnings_follow_a_held_stop_only_where_stderr_cannot_block(self):
+        class DescriptorlessStderr(io.TextIOBase):
+            def __init__(self):
+                super().__init__()
+                self.text = []
+
+            def write(self, text):
+                self.text.append(text)
+                return len(text)
+
+        failure = OSError(errno.EAGAIN, "Resource temporarily unavailable")
+        for target in ("regular-file", "replaced-in-memory", "descriptorless"):
+            with self.subTest(target=target), contextlib.ExitStack() as stack:
+                self.prepare_partial_install()
+                delivered = []
+
+                def handler(signum, frame):
+                    # A host can note the stop and act on it after render returns.
+                    delivered.append(signum)
+
+                stack.callback(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, handler))
+                stack.enter_context(self.recovered_preview_rename(stop=signal.SIGTERM))
+                if target == "descriptorless":
+                    stderr = output = DescriptorlessStderr()
+                else:
+                    stderr = stack.enter_context(tempfile.TemporaryFile("w+", encoding="utf-8"))
+                    stack.enter_context(mock.patch.object(subprocess, "Popen", side_effect=failure))
+                    output = stderr
+                if target == "replaced-in-memory":
+                    output = io.StringIO()
+                    recovering_replace = os.replace
+
+                    def replace(source, destination, **kwargs):
+                        if destination == self.preview.name:
+                            sys.stderr = output
+                        return recovering_replace(source, destination, **kwargs)
+
+                    stack.enter_context(mock.patch.object(os, "replace", replace))
+                self.run_render(stderr=stderr)
+
+                if target == "descriptorless":
+                    text = "".join(output.text)
+                elif target == "regular-file":
+                    output.seek(0)
+                    text = output.read()
+                else:
+                    text = output.getvalue()
+                self.assertEqual(delivered, [signal.SIGTERM])
+                if target == "descriptorless":
+                    # Such a stream cannot show whether a write would block the caller.
+                    self.assertNotIn(self.RECOVERED_WARNING, text)
+                else:
+                    self.assertIn(self.RECOVERED_WARNING, text)
+                self.assert_provenance_rebuilt()
+
     def test_stop_signals_reach_their_handler_when_a_restore_fails(self):
         self.prepare_partial_install()
         original_signal = signal.signal
@@ -2072,6 +2127,67 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         signal.raise_signal(signal.SIGTERM)
         self.assertEqual(delivered, [signal.SIGINT, signal.SIGTERM, signal.SIGTERM])
         self.assert_provenance_rebuilt()
+
+    def test_queued_stops_reach_their_handlers_when_a_queued_handler_raises(self):
+        # Library mode: Python's SIGINT handler raises KeyboardInterrupt. Neither SIGINT nor SIGTERM can be restored.
+        self.prepare_partial_install()
+        original_signal = signal.signal
+        delivered = []
+
+        def handle_term(signum, frame):
+            delivered.append(signum)
+
+        def handle_hup(signum, frame):
+            delivered.append(signum)
+            # Both arrive while the held SIGHUP is replayed.
+            signal.raise_signal(signal.SIGINT)
+            signal.raise_signal(signal.SIGTERM)
+
+        self.addCleanup(original_signal, signal.SIGTERM, original_signal(signal.SIGTERM, handle_term))
+        self.addCleanup(original_signal, signal.SIGHUP, original_signal(signal.SIGHUP, handle_hup))
+        self.addCleanup(original_signal, signal.SIGINT, original_signal(signal.SIGINT, signal.default_int_handler))
+
+        def set_handler(signum, disposition):
+            if (signum, disposition) in ((signal.SIGTERM, handle_term), (signal.SIGINT, signal.default_int_handler)):
+                raise RuntimeError("restore refused")
+            return original_signal(signum, disposition)
+
+        with mock.patch.object(signal, "signal", set_handler), self.recovered_preview_rename(stop=signal.SIGHUP):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_render()
+        # SIGINT was queued first, and its handler raising did not skip SIGTERM.
+        self.assertEqual(delivered, [signal.SIGHUP, signal.SIGTERM])
+
+        # Render's collector is still installed for both, and forwards later stops.
+        signal.raise_signal(signal.SIGTERM)
+        self.assertEqual(delivered, [signal.SIGHUP, signal.SIGTERM, signal.SIGTERM])
+        with self.assertRaises(KeyboardInterrupt):
+            signal.raise_signal(signal.SIGINT)
+        self.assert_provenance_rebuilt()
+
+    def test_replay_runs_every_queued_handler_when_one_raises(self):
+        replay = GALLERY["replay_render_handlers"]
+        calls = []
+        queue = {signal.SIGINT: "held", signal.SIGTERM: "held"}
+
+        def interrupting(signum, frame):
+            calls.append((signum, frame))
+            if len(calls) == 1:
+                # Stops that arrive meanwhile join the queue, including another of this one.
+                queue[signal.SIGHUP] = "arrived"
+                queue[signal.SIGINT] = "again"
+                raise KeyboardInterrupt
+
+        def record(signum, frame):
+            calls.append((signum, frame))
+
+        handlers = {signal.SIGINT: interrupting, signal.SIGTERM: record, signal.SIGHUP: record}
+        with self.assertRaises(KeyboardInterrupt):
+            replay(queue, handlers)
+        self.assertEqual(calls, [
+            (signal.SIGINT, "held"), (signal.SIGTERM, "held"), (signal.SIGHUP, "arrived"), (signal.SIGINT, "again"),
+        ])
+        self.assertEqual(queue, {})
 
     def test_fatal_handoff_restores_stop_handlers_when_a_signal_handler_raises(self):
         # In library mode, Python's SIGINT handler is back in place before render resets the fatal
@@ -2293,6 +2409,18 @@ elif phase == "render-error":
         return original_print_message(parser, message, file)
 
     argparse.ArgumentParser._print_message = announce_error
+elif phase == "stdout-flush":
+    class AnnouncedFlush(io.TextIOWrapper):
+        announced = False
+
+        def flush(self):
+            if not self.announced:
+                self.announced = True
+                control.sendall(b"o")
+            super().flush()
+
+    # Block-buffered, so the final line waits for a flush.
+    sys.stdout = AnnouncedFlush(open(1, "wb", closefd=False), encoding="utf-8")
 elif phase == "warning-mask-raises":
     def raise_from_handler(received, frame):
         raise RuntimeError("mask restore interrupted")
@@ -2367,7 +2495,7 @@ def stage(root, shader_ids, preview_times, records, scratch):
         os.path.samestat(os.fstat(2), os.stat(os.devnull)) and os.get_inheritable(2)
     ):
         raise RuntimeError("native tools would not inherit the null device as stderr")
-    if phase in ("native", "lock", "recover", "flush-blocked"):
+    if phase in ("native", "lock", "recover", "flush-blocked", "stdout-flush"):
         pause()
     for shader_id in shader_ids:
         preview = scratch / f"{shader_id}.webp"
@@ -2488,8 +2616,13 @@ except RuntimeError as error:
             os.set_blocking(writer, previous)
 
     @contextlib.contextmanager
-    def paused_render_cli(self, phase, signum, *, full_output=False, capture_stdout=False, stderr=None):
-        """Run the CLI until it pauses. Stderr can be a descriptor, "pipe", "closed" or "absent"."""
+    def paused_render_cli(
+        self, phase, signum, *, full_output=False, capture_stdout=False, stdout=None, stderr=None,
+    ):
+        """Run the CLI until it pauses.
+
+        Stdout can be "closed". Stderr can be a descriptor, "pipe", "closed" or "absent".
+        """
         (self.root / "index.json").write_text(
             json.dumps({**self.index, "defaultShaderID": self.index["shaders"][0]}), encoding="utf-8",
         )
@@ -2511,6 +2644,11 @@ except RuntimeError as error:
                 reader, error_output = os.pipe()
                 os.close(reader)
                 connections.callback(os.close, error_output)
+            standard_output = subprocess.PIPE if capture_stdout else output
+            if stdout == "closed":
+                reader, standard_output = os.pipe()
+                os.close(reader)
+                connections.callback(os.close, standard_output)
 
             command = [
                 sys.executable, "-I", "-B", "-c", self.CLI_RENDER_PROBE,
@@ -2524,8 +2662,7 @@ except RuntimeError as error:
                     *command,
                 ]
             process = subprocess.Popen(
-                command, pass_fds=(child.fileno(),),
-                stdout=subprocess.PIPE if capture_stdout else output, stderr=error_output,
+                command, pass_fds=(child.fileno(),), stdout=standard_output, stderr=error_output,
             )
             child.close()
             try:
@@ -2625,6 +2762,30 @@ except RuntimeError as error:
         with self.paused_render_cli("recover", signal.SIGINT, stderr="closed") as (process, control):
             control.sendall(b"g")
             self.assertEqual(process.wait(timeout=5), 0)
+        self.assert_provenance_rebuilt()
+        self.assertFalse(self.temporary_outputs())
+
+    def test_cli_exit_status_ignores_a_closed_stdout_pipe(self):
+        self.prepare_partial_install()
+        with self.paused_render_cli("stdout-flush", signal.SIGINT, stdout="closed") as (process, control):
+            control.sendall(b"g")
+            self.assertEqual(control.recv(1), b"o")
+            self.assertEqual(process.wait(timeout=5), 0)
+        self.assert_provenance_rebuilt()
+        self.assertFalse(self.temporary_outputs())
+
+    def test_cli_exits_on_ctrl_c_while_flushing_a_full_stdout(self):
+        # Python's flush at exit would ignore Ctrl-C, so the CLI flushes stdout itself.
+        self.prepare_partial_install()
+        with self.paused_render_cli(
+            "stdout-flush", signal.SIGINT, full_output=True, stderr=subprocess.DEVNULL,
+        ) as (process, control):
+            control.sendall(b"g")
+            self.assertEqual(control.recv(1), b"o")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                process.wait(timeout=0.1)
+            process.send_signal(signal.SIGINT)
+            self.assertEqual(process.wait(timeout=2.5), -signal.SIGINT)
         self.assert_provenance_rebuilt()
         self.assertFalse(self.temporary_outputs())
 
@@ -2743,6 +2904,13 @@ except RuntimeError as error:
             self.assertEqual(control.recv(1), b"e")
             self.assertEqual(process.wait(timeout=2.5), 1)
             self.assertIn(b"shader gallery: index.json:", process.stderr.read())
+
+    def test_cli_reports_a_render_error_with_status_1_when_stderr_is_closed(self):
+        # argparse ignores the failed write, but its text stays buffered for the flush at exit.
+        with self.paused_render_cli("render-error", signal.SIGINT, stderr="closed") as (process, control):
+            control.sendall(b"g")
+            self.assertEqual(control.recv(1), b"e")
+            self.assertEqual(process.wait(timeout=5), 1)
 
     def test_cli_exits_on_ctrl_c_while_flushing_buffered_stderr_before_publication(self):
         self.prepare_partial_install()

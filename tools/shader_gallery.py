@@ -109,13 +109,27 @@ def close_output(target, path):
 def require_render_signal_context():
     if threading.current_thread() is not threading.main_thread():
         raise ValueError("render must run in the main thread so it can defer stop signals during publication")
+    if not in_main_interpreter():
+        raise ValueError("render must run in the main interpreter so it can defer stop signals during publication")
+
+
+def in_main_interpreter():
     try:
         from concurrent import interpreters
     except ImportError:
-        # Python < 3.14 has no public subinterpreter API. An unsupported setter fails during setup.
-        return
-    if interpreters.get_current().id != interpreters.get_main().id:
-        raise ValueError("render must run in the main interpreter so it can defer stop signals during publication")
+        pass
+    else:
+        return interpreters.get_current().id == interpreters.get_main().id
+    # Earlier versions have only private modules: _interpreters in 3.13 and _xxsubinterpreters before it.
+    try:
+        import _interpreters as interpreters
+    except ImportError:
+        try:
+            import _xxsubinterpreters as interpreters
+        except ImportError:
+            # Render cannot tell. A subinterpreter then fails when publication installs signal handlers.
+            return True
+    return interpreters.get_current() == interpreters.get_main()
 
 
 @contextmanager
@@ -123,9 +137,14 @@ def defer_render_signals(pending, warnings, warning_output, *, cli):
     """Hold stop signals from start() until exit, then report warnings and deliver the held signals."""
     dispositions = {}
     previous_mask = None
+    delivered = False
 
     def remember(signum, frame):
-        pending.setdefault(signum, frame)
+        if delivered:
+            # Render could not put the original handler back. Act on the signal as that handler would.
+            forward_render_signal(signum, frame, dispositions[signum])
+        else:
+            pending.setdefault(signum, frame)
 
     def start():
         nonlocal previous_mask
@@ -163,9 +182,13 @@ def defer_render_signals(pending, warnings, warning_output, *, cli):
                 if dispositions or deadline is not None:
                     reported = report_publication_warnings(warnings, pending, warning_output, deadline=deadline)
         finally:
-            deliver_render_signals(pending, dispositions, cli=cli)
-        # A fallback may block. Run it only with the original handlers back in place and no held stop.
-        if not reported and not pending:
+            try:
+                deliver_render_signals(pending, dispositions, cli=cli)
+            finally:
+                delivered = True
+        # A fallback may block, so it runs only with the original handlers back in place. Any held
+        # stop reached a handler that returned: a fatal default or a raising handler ends render first.
+        if not reported:
             write_warnings_directly(warnings)
 
 
@@ -218,13 +241,37 @@ def deliver_fatal_render_signal(pending, fatal, *, cli_sigint):
 
 
 def raise_held_fatal_signal(pending, fatal):
-    signum = next((signum for signum in pending if signum in fatal), None)
-    if signum is not None and signal.getsignal(signum) == signal.SIG_DFL:
+    # A failed reset leaves render's collector in place, so act on a held signal whose reset worked.
+    signum = next(
+        (signum for signum in pending if signum in fatal and signal.getsignal(signum) == signal.SIG_DFL), None,
+    )
+    if signum is not None:
         # Deliver on this thread before restoring Python's SIGINT handler. A process-directed
         # signal could reach another thread after the restore.
-        signal.raise_signal(signum)
-        # The mask render started with may also block it.
-        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signum})
+        raise_default_signal(signum)
+
+
+def raise_default_signal(signum):
+    signal.raise_signal(signum)
+    # The mask render started with may also block it.
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signum})
+
+
+def terminate_by_signal(signum):
+    """End the process with the default action of signum."""
+    try:
+        set_signal_handler(signum, signal.SIG_DFL)
+    finally:
+        # A pending handler can raise after the reset took effect.
+        if signal.getsignal(signum) == signal.SIG_DFL:
+            raise_default_signal(signum)
+
+
+def forward_render_signal(signum, frame, disposition):
+    if disposition == signal.SIG_DFL:
+        terminate_by_signal(signum)
+    else:
+        disposition(signum, frame)
 
 
 def set_signal_handler(signum, handler):
@@ -259,7 +306,9 @@ def prepare_publication_stderr():
         if isinstance(descriptor, int) and descriptor >= 0:
             encoding = getattr(stderr, "encoding", None) or "utf-8"
             # Keep buffered diagnostics ahead of subprocess output while stops are still interruptible.
-            stderr.flush()
+            # The subprocess writes to the descriptor, so it does not need this flush to succeed.
+            with suppress(OSError, ValueError):
+                stderr.flush()
             return stderr, (descriptor, encoding), False
     return stderr, None, False
 
@@ -287,6 +336,8 @@ def write_warnings_directly(warnings):
 def write_warnings_in_child(descriptor, encoding, warnings, pending, *, deadline):
     """Write through a child that render can stop waiting for. Return False if none started."""
     # A shared pipe can fill after it reports readiness. Only the child can block on stderr.
+    # So render does not flush sys.stderr here. prepare_publication_stderr flushed it before the lock,
+    # and text buffered since then can follow these warnings.
     if pending and deadline is None:
         deadline = monotonic() + STOP_WARNING_TIMEOUT
     try:
@@ -1497,8 +1548,14 @@ def main():
     try:
         reopen_closed_standard_descriptors()
         if args.command == "render":
-            render(root, read_gallery_index(root), args, cli=True)
-            discard_unwritable_stderr()
+            try:
+                render(root, read_gallery_index(root), args, cli=True)
+                discard_unwritable_stderr()
+            except KeyboardInterrupt:
+                # Exit by SIGINT as Python would, but skip the traceback and the final flush of
+                # stderr, which could block on a full pipe.
+                terminate_by_signal(signal.SIGINT)
+                raise
         else:
             build(root, checker_artifact=args.checker_artifact)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import reprlib
 from secrets import token_hex
+import select
 import selectors
 import shutil
 import signal
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 from time import monotonic
 
 
@@ -33,6 +35,9 @@ STEP_SUMMARY_LIMIT = 1024 * 1024
 CHECKER_SUMMARY_LIMIT = 2 * 1024
 CHECKER_SUMMARY_HEAD = 512
 CHECKER_TIMEOUT = 30
+# Seconds render spends reporting publication warnings before acting on a deferred stop signal.
+STOP_WARNING_TIMEOUT = 1
+WARNING_PREFIX = "shader gallery warning: "
 PREVIEW_DIRECTORY = Path("gallery/previews")
 PROVENANCE_PATH = PREVIEW_DIRECTORY.parent / "preview-provenance.json"
 RENDER_LOCK_PATH = PREVIEW_DIRECTORY.parent / ".render.lock"
@@ -100,22 +105,24 @@ def close_output(target, path):
 
 
 @contextmanager
-def defer_render_signals(pending, *, cli):
+def defer_render_signals(pending, warnings, *, cli):
+    """Hold stop signals from start() until exit, then report warnings and deliver the held signals."""
+    if threading.current_thread() is not threading.main_thread():
+        # Only the main thread can install signal handlers. Fail before native work, not at publication.
+        raise ValueError("render must run in the main thread so it can defer stop signals during publication")
     dispositions = {}
 
     def remember(signum, frame):
         pending.setdefault(signum, frame)
 
     def restore(signum, previous):
-        if cli and signum == signal.SIGINT and signum in pending and previous is signal.default_int_handler:
-            # Exit by SIGINT without letting a traceback block on a full stderr pipe.
-            previous = signal.SIG_DFL
         dispositions[signum] = previous
         signal.signal(signum, previous)
 
     try:
         with ExitStack() as handlers:
             def start():
+                installed = []
                 # A process-wide handler also catches signals delivered to another thread.
                 for signum in TERMINATION_SIGNALS:
                     previous = signal.getsignal(signum)
@@ -123,23 +130,78 @@ def defer_render_signals(pending, *, cli):
                         continue
                     handlers.callback(restore, signum, previous)
                     signal.signal(signum, remember)
+                    installed.append(signum)
+                # Blocking them here keeps them from interrupting this thread's filesystem calls,
+                # which Python does not retry. Restoring the mask, before the handlers, runs remember for held signals.
+                previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, installed)
+                handlers.callback(signal.pthread_sigmask, signal.SIG_SETMASK, previous_mask)
 
             yield start
     finally:
-        for signum, frame in pending.items():
-            disposition = dispositions[signum]
-            if disposition == signal.SIG_DFL:
-                os.kill(os.getpid(), signum)
-            else:
-                disposition(signum, frame)
+        try:
+            report_publication_warnings(warnings, stopping=bool(pending))
+        finally:
+            deliver_render_signals(pending, dispositions, cli=cli)
 
 
-def report_publication_warnings(warnings, pending_stops):
-    if pending_stops:
+def deliver_render_signals(pending, dispositions, *, cli):
+    def deliver(signum, frame):
+        disposition = dispositions[signum]
+        # Decide only after every handler is restored: a signal can arrive while its handler is being restored.
+        if cli and signum == signal.SIGINT and disposition is signal.default_int_handler:
+            # Exit by SIGINT without letting a traceback block on a full stderr pipe.
+            signal.signal(signum, signal.SIG_DFL)
+            disposition = signal.SIG_DFL
+        if disposition == signal.SIG_DFL:
+            os.kill(os.getpid(), signum)
+        else:
+            disposition(signum, frame)
+
+    # ExitStack delivers every held signal even when a handler raises, and chains the exceptions.
+    with ExitStack() as delivery:
+        for signum, frame in reversed(list(pending.items())):
+            delivery.callback(deliver, signum, frame)
+
+
+def report_publication_warnings(warnings, *, stopping):
+    if not stopping:
+        for message in warnings:
+            warn_quietly(message)
         return
+    # A full stderr pipe must not delay a stop signal for long.
+    deadline = monotonic() + STOP_WARNING_TIMEOUT
     for message in warnings:
-        with suppress(OSError, ValueError):
-            warn(message)
+        if not warn_before(message, deadline):
+            return
+
+
+def warn_quietly(message):
+    # A failed diagnostic write must not change the outcome of a render.
+    with suppress(OSError, ValueError):
+        warn(message)
+
+
+def warn_before(message, deadline):
+    """Write a warning to stderr unless it stays full until the deadline. Return whether all of it was written."""
+    try:
+        descriptor = sys.stderr.fileno()
+    except (AttributeError, OSError, ValueError):
+        # An in-process stream does not block.
+        warn_quietly(message)
+        return True
+    encoding = getattr(sys.stderr, "encoding", None) or "utf-8"
+    data = f"{WARNING_PREFIX}{message}\n".encode(encoding, errors="backslashreplace")
+    try:
+        while data:
+            remaining = deadline - monotonic()
+            if remaining <= 0 or not select.select([], [descriptor], [], remaining)[1]:
+                return False
+            # A pipe reports ready with at least PIPE_BUF bytes free, so this write does not block.
+            # Setting O_NONBLOCK instead would also affect other processes that share this stderr.
+            data = data[os.write(descriptor, data[:select.PIPE_BUF]):]
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def read_json(root, path, *, object_pairs_hook=None, parse_int=int, parent_fd=None):
@@ -460,7 +522,7 @@ def sync_descriptor(descriptor):
             fcntl.fcntl(descriptor, full_sync)
             return
         except InterruptedError:
-            # Older Python versions can return EINTR after a deferred signal's handler runs.
+            # Older Python versions can return EINTR after a signal handler that returns.
             continue
         except OSError as error:
             # Filesystems without F_FULLFSYNC report different unsupported-operation errors.
@@ -538,15 +600,16 @@ def render(root, index, args, *, cli=False):
     warnings = []
     pending_stops = {}
     with ExitStack() as outputs:
-        # ExitStack closes the publication lock and scratch before delivering signals or reporting warnings.
-        outputs.callback(report_publication_warnings, warnings, pending_stops)
-        defer_stops = outputs.enter_context(defer_render_signals(pending_stops, cli=cli))
+        # ExitStack closes the publication lock and scratch before reporting warnings or delivering signals.
+        defer_stops = outputs.enter_context(defer_render_signals(pending_stops, warnings, cli=cli))
         gallery = outputs.enter_context(open_input_directory(root, PREVIEW_DIRECTORY.parent))
         with open_render_previews(gallery, missing_ok=True) as previews:
             if previews is not None:
                 for path in preview_paths.values():
                     output_is_link(previews, path)
-            _, provenance_issue = read_render_provenance(root, gallery, full_render=full_render, report_warning=warn)
+            _, provenance_issue = read_render_provenance(
+                root, gallery, full_render=full_render, report_warning=warn_quietly,
+            )
             cache = root / ".cache/gallery"
             cache.mkdir(parents=True, exist_ok=True)
             scratch = Path(outputs.enter_context(tempfile.TemporaryDirectory(dir=cache)))
@@ -556,7 +619,7 @@ def render(root, index, args, *, cli=False):
             check_render_lock(gallery, lock_descriptor)
             # Identical stills need only read access.
             if previews is not None and not os.access(PREVIEW_DIRECTORY.name, os.W_OK, dir_fd=gallery):
-                warn(
+                warn_quietly(
                     f"{PREVIEW_DIRECTORY}/ is not writable. Render will fail after native work "
                     "if a selected still is new or changed."
                 )
@@ -801,7 +864,7 @@ def page(index, cards):
 
 
 def warn(message):
-    print(f"shader gallery warning: {message}", file=sys.stderr)
+    print(f"{WARNING_PREFIX}{message}", file=sys.stderr)
 
 
 def valid_provenance_record(record):
@@ -1233,6 +1296,19 @@ def build_site(root, index, build_warning, checker_artifact):
     print(f"Built {len(cards)} shader cards in {destination}")
 
 
+def discard_unwritable_stderr():
+    # Render ignores failed warning writes, but their text stays buffered. Without this,
+    # the failed flush at exit would turn a successful render into exit status 120.
+    try:
+        sys.stderr.flush()
+    except OSError:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stderr.fileno())
+        finally:
+            os.close(devnull)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
@@ -1246,6 +1322,7 @@ def main():
     try:
         if args.command == "render":
             render(root, read_gallery_index(root), args, cli=True)
+            discard_unwritable_stderr()
         else:
             build(root, checker_artifact=args.checker_artifact)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

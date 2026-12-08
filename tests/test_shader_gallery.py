@@ -2013,6 +2013,96 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         ), warnings)
         self.assertFalse(self.temporary_outputs())
 
+    def test_publication_warnings_follow_a_held_stop_whose_handler_returns(self):
+        class DescriptorlessStderr(io.TextIOBase):
+            def __init__(self):
+                super().__init__()
+                self.text = []
+
+            def write(self, text):
+                self.text.append(text)
+                return len(text)
+
+        failure = OSError(errno.EAGAIN, "Resource temporarily unavailable")
+        for fallback in ("spawn", "descriptorless"):
+            with self.subTest(fallback=fallback), contextlib.ExitStack() as stack:
+                self.prepare_partial_install()
+                delivered = []
+
+                def handler(signum, frame):
+                    # A host can note the stop and act on it after render returns.
+                    delivered.append(signum)
+
+                stack.callback(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, handler))
+                if fallback == "spawn":
+                    stderr = stack.enter_context(tempfile.TemporaryFile("w+", encoding="utf-8"))
+                    stack.enter_context(mock.patch.object(subprocess, "Popen", side_effect=failure))
+                else:
+                    stderr = DescriptorlessStderr()
+                with self.recovered_preview_rename(stop=signal.SIGTERM):
+                    self.run_render(stderr=stderr)
+
+                if fallback == "spawn":
+                    stderr.seek(0)
+                    output = stderr.read()
+                else:
+                    output = "".join(stderr.text)
+                self.assertEqual(delivered, [signal.SIGTERM])
+                self.assertIn(self.RECOVERED_WARNING, output)
+                self.assert_provenance_rebuilt()
+
+    def test_publication_warnings_keep_the_writer_after_a_failed_flush(self):
+        class FlakyFlush(io.TextIOWrapper):
+            failed = False
+
+            def flush(self):
+                if not self.failed:
+                    self.failed = True
+                    raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
+                super().flush()
+
+        self.prepare_partial_install()
+        events = []
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "stderr.log"
+            # Render flushes stderr before taking the publication lock. Here that flush fails once.
+            with FlakyFlush(log.open("wb"), encoding="utf-8") as stderr:
+                with self.interrupting_handler(signal.SIGTERM, events):
+                    with self.recovered_preview_rename(stop=signal.SIGTERM):
+                        with self.assertRaises(KeyboardInterrupt):
+                            self.run_render(stderr=stderr)
+                self.assertTrue(stderr.failed)
+            output = log.read_text(encoding="utf-8")
+
+        self.assertEqual(events, ["SIGTERM"])
+        self.assertIn(self.RECOVERED_WARNING, output)
+        self.assert_provenance_rebuilt()
+
+    def test_stop_signals_reach_their_handler_when_a_restore_fails(self):
+        original_signal = signal.signal
+        delivered = []
+
+        def handler(signum, frame):
+            delivered.append(signum)
+
+        # Cleanups run in reverse, so this runs before setUp checks that the stop handlers are unchanged.
+        self.addCleanup(original_signal, signal.SIGTERM, original_signal(signal.SIGTERM, handler))
+
+        def set_handler(signum, disposition):
+            if (signum, disposition) == (signal.SIGTERM, handler):
+                raise RuntimeError("restore refused")
+            return original_signal(signum, disposition)
+
+        with mock.patch.object(signal, "signal", set_handler):
+            with self.assertRaisesRegex(RuntimeError, "restore refused"):
+                self.run_render()
+
+        # Render's collector is still installed, so a later stop has to pass through it.
+        self.assertIsNot(signal.getsignal(signal.SIGTERM), handler)
+        signal.raise_signal(signal.SIGTERM)
+        self.assertEqual(delivered, [signal.SIGTERM])
+        self.assert_provenance_rebuilt()
+
     def test_fatal_handoff_restores_stop_handlers_when_a_signal_handler_raises(self):
         # In library mode, Python's SIGINT handler is back in place before render resets the fatal
         # defaults, so a SIGINT can raise from signal.signal or pthread_sigmask during the handoff.
@@ -2079,7 +2169,12 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         self.assertEqual(self.manifest.read_text(encoding="utf-8"), "{")
         self.assertFalse(self.temporary_outputs())
 
-    @unittest.skipUnless(importlib.util.find_spec("concurrent.interpreters"), "requires Python 3.14+")
+    @unittest.skipUnless(
+        any(importlib.util.find_spec(name) for name in (
+            "concurrent.interpreters", "_interpreters", "_xxsubinterpreters",
+        )),
+        "requires subinterpreter support",
+    )
     def test_render_rejects_subinterpreters_before_native_work(self):
         probe = f"""
 from pathlib import Path
@@ -2100,13 +2195,28 @@ else:
     raise AssertionError('render accepted a subinterpreter')
 """
         run_probe = f"""
-from concurrent import interpreters
-
-interpreter = interpreters.create()
 try:
-    interpreter.exec({probe!r})
-finally:
-    interpreter.close()
+    from concurrent import interpreters
+except ImportError:
+    # Python 3.13 has _interpreters, and earlier versions _xxsubinterpreters.
+    try:
+        import _interpreters as interpreters
+    except ImportError:
+        import _xxsubinterpreters as interpreters
+    interpreter = interpreters.create()
+    try:
+        # Python 3.13 returns a failure summary, and earlier versions raise.
+        failure = interpreters.run_string(interpreter, {probe!r})
+        if failure is not None:
+            raise SystemExit(str(failure))
+    finally:
+        interpreters.destroy(interpreter)
+else:
+    interpreter = interpreters.create()
+    try:
+        interpreter.exec({probe!r})
+    finally:
+        interpreter.close()
 """
         result = self.run_process([sys.executable, "-I", "-B", "-c", run_probe], capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -2161,9 +2271,18 @@ main = runpy.run_path(path)["main"]
 gallery = main.__globals__
 gallery["__file__"] = str(Path(checkout) / "tools/shader_gallery.py")
 
-if phase == "warning-buffered":
+if phase in ("warning-buffered", "flush-blocked"):
     sys.stderr = open(2, "w", encoding="utf-8", closefd=False)
     sys.stderr.write("earlier buffered diagnostic\n")
+    if phase == "flush-blocked":
+        original_prepare = gallery["prepare_publication_stderr"]
+
+        def prepare_after_marker():
+            # Render flushes the buffered diagnostic next, before taking the publication lock.
+            control.sendall(b"p")
+            return original_prepare()
+
+        gallery["prepare_publication_stderr"] = prepare_after_marker
 elif phase.startswith("warning-fallback-"):
     if phase == "warning-fallback-spawn":
         def reject_warning_writer(*args, **kwargs):
@@ -2189,7 +2308,7 @@ elif phase.startswith("warning-fallback-"):
     gallery["warn"] = warn_from_fallback
 elif phase == "warning-mask-raises":
     def raise_from_handler(received, frame):
-        raise KeyboardInterrupt("mask restore interrupted")
+        raise RuntimeError("mask restore interrupted")
 
     signal.signal(signal.SIGUSR1, raise_from_handler)
 elif phase in ("warning", "warning-slow"):
@@ -2223,6 +2342,16 @@ elif phase == "sigterm-handoff-reset-error":
 
     signal.signal = reject_term_reset
     signal.raise_signal = reject_replay
+elif phase == "fatal-handoff-partial-reset":
+    original_signal = signal.signal
+    original_signal(signal.SIGHUP, signal.SIG_DFL)
+
+    def reject_hup_reset(received, handler):
+        if received == signal.SIGHUP and handler == signal.SIG_DFL:
+            raise RuntimeError("failed SIGHUP reset")
+        return original_signal(received, handler)
+
+    signal.signal = reject_hup_reset
 elif phase.startswith("sigint-handoff"):
     original_signal = signal.signal
 
@@ -2251,7 +2380,7 @@ def stage(root, shader_ids, preview_times, records, scratch):
         os.path.samestat(os.fstat(2), os.stat(os.devnull)) and os.get_inheritable(2)
     ):
         raise RuntimeError("native tools would not inherit the null device as stderr")
-    if phase in ("native", "lock", "recover"):
+    if phase in ("native", "lock", "recover", "flush-blocked"):
         pause()
     for shader_id in shader_ids:
         preview = scratch / f"{shader_id}.webp"
@@ -2286,9 +2415,9 @@ if phase in ("rename", "unrecorded", "sync", "sigint-handoff-blocked"):
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
-if phase in ("rename", "unrecorded", "sigterm-handoff-reset-error") or phase.startswith(
-    ("warning", "sigint-handoff", "mixed-handlers")
-):
+if phase in (
+    "rename", "unrecorded", "sigterm-handoff-reset-error", "fatal-handoff-partial-reset",
+) or phase.startswith(("warning", "sigint-handoff", "mixed-handlers")):
     original_replace = os.replace
 
     def replace(source, destination, **kwargs):
@@ -2301,7 +2430,7 @@ if phase in ("rename", "unrecorded", "sigterm-handoff-reset-error") or phase.sta
             elif phase == "warning-mask-raises":
                 signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
                 signal.raise_signal(signal.SIGUSR1)
-            elif phase.startswith("mixed-handlers"):
+            elif phase.startswith("mixed-handlers") or phase == "fatal-handoff-partial-reset":
                 signal.raise_signal(signal.SIGTERM)
                 signal.raise_signal(signal.SIGHUP)
             if phase in ("rename", "unrecorded"):
@@ -2342,11 +2471,9 @@ elif phase == "lock":
 sys.argv = [path, "render"]
 try:
     main()
-except KeyboardInterrupt as error:
-    if phase != "warning-mask-raises" or str(error) != "mask restore interrupted":
-        raise
-    raise SystemExit(17)
 except RuntimeError as error:
+    if phase == "warning-mask-raises" and str(error) == "mask restore interrupted":
+        raise SystemExit(17)
     if phase != "sigterm-handoff-reset-error" or str(error) != "failed SIGTERM reset 1":
         raise
     assert restore_attempts == [signal.SIGTERM] * 3
@@ -2576,23 +2703,52 @@ except RuntimeError as error:
         self.assertFalse(self.temporary_outputs())
 
     def test_cli_warning_fallback_does_not_hold_a_stop(self):
-        for fallback in ("spawn", "descriptorless"):
-            for already_pending in (False, True):
-                with self.subTest(fallback=fallback, already_pending=already_pending):
-                    self.prepare_partial_install()
-                    with self.paused_render_cli(
-                        f"warning-fallback-{fallback}", signal.SIGTERM, full_output=True,
-                    ) as (process, control):
-                        if already_pending:
-                            process.send_signal(signal.SIGTERM)
-                        control.sendall(b"g")
-                        if not already_pending:
-                            self.assertEqual(control.recv(1), b"f")
-                            with self.assertRaises(subprocess.TimeoutExpired):
-                                process.wait(timeout=0.1)
-                            process.send_signal(signal.SIGTERM)
-                        self.assertEqual(process.wait(timeout=2.5), -signal.SIGTERM)
-                    self.assertFalse(self.temporary_outputs())
+        # With a full stderr, Ctrl-C must not leave a traceback blocked on the same pipe.
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            for fallback in ("spawn", "descriptorless"):
+                for already_pending in (False, True):
+                    with self.subTest(signal=signum.name, fallback=fallback, already_pending=already_pending):
+                        self.prepare_partial_install()
+                        with self.paused_render_cli(
+                            f"warning-fallback-{fallback}", signum, full_output=True,
+                        ) as (process, control):
+                            if already_pending:
+                                process.send_signal(signum)
+                            control.sendall(b"g")
+                            if not already_pending:
+                                self.assertEqual(control.recv(1), b"f")
+                                with self.assertRaises(subprocess.TimeoutExpired):
+                                    process.wait(timeout=0.1)
+                                process.send_signal(signum)
+                            self.assertEqual(process.wait(timeout=2.5), -signum)
+                        self.assertFalse(self.temporary_outputs())
+
+    def test_cli_exits_on_ctrl_c_while_flushing_buffered_stderr_before_publication(self):
+        self.prepare_partial_install()
+        original = self.gallery_snapshot()
+        with contextlib.ExitStack() as pipe:
+            reader, writer = os.pipe()
+            pipe.callback(os.close, reader)
+            pipe.callback(os.close, writer)
+            with self.paused_render_cli("flush-blocked", signal.SIGINT, stderr=writer) as (process, control):
+                self.fill_output_pipe(writer)
+                control.sendall(b"g")
+                self.assertEqual(control.recv(1), b"p")
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    process.wait(timeout=0.1)
+                process.send_signal(signal.SIGINT)
+                self.assertEqual(process.wait(timeout=2.5), -signal.SIGINT)
+        self.assertEqual(self.gallery_snapshot(), original)
+        self.assertEqual(list((self.root / ".cache/gallery").iterdir()), [])
+
+    def test_cli_delivers_a_held_fatal_signal_whose_reset_succeeded(self):
+        # Held signals are collected in signal-number order, so SIGHUP comes first. Its reset always fails.
+        self.prepare_partial_install()
+        with self.paused_render_cli("fatal-handoff-partial-reset", signal.SIGTERM) as (process, control):
+            control.sendall(b"g")
+            self.assertEqual(process.wait(timeout=5), -signal.SIGTERM)
+        self.assert_provenance_rebuilt()
+        self.assertFalse(self.temporary_outputs())
 
     def test_mask_restore_exception_propagates_even_when_warning_output_is_blocked(self):
         for full_output in (False, True):

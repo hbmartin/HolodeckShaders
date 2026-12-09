@@ -468,10 +468,23 @@ def warn_quietly(message):
             warn(message)
 
 
+def write_render_stdout(text, *, flush=False):
+    stream = sys.stdout
+    if stream is None:
+        return
+    try:
+        stream.write(text)
+        if flush:
+            stream.flush()
+    except (OSError, ValueError) as error:
+        # Built-in stream failures originate at the write or flush call. A Python signal handler
+        # or stream callback adds a frame and may be cancelling the render.
+        if error.__traceback__.tb_next is not None:
+            raise
+
+
 def print_status(message, *, flush=False):
-    # Status lines are informational, so output that cannot be written must not change a render's outcome.
-    with suppress(OSError, ValueError):
-        print(message, flush=flush)
+    write_render_stdout(f"{message}\n", flush=flush)
 
 
 def read_json(root, path, *, object_pairs_hook=None, parse_int=int, parent_fd=None):
@@ -966,6 +979,14 @@ def publish_render(
             raise
 
 
+def run_render_command(command):
+    # Give the child a stdout reader even if the gallery's own reader goes away during the command.
+    result = subprocess.run(command, stdout=subprocess.PIPE)
+    if result.stdout:
+        write_render_stdout(result.stdout.decode("utf-8", errors="replace"), flush=True)
+    result.check_returncode()
+
+
 def stage_render(root, shader_ids, preview_times, provenance, scratch):
     installed_tool = shutil.which("holodeck-shader-tool")
     if installed_tool is None:
@@ -977,24 +998,21 @@ def stage_render(root, shader_ids, preview_times, provenance, scratch):
     python = str(Path(sys.executable).absolute())
     tool = str(Path(installed_tool).absolute())
     print_status(f"Using Holodeck shader tool: {tool}", flush=True)
-    subprocess.run(
+    run_render_command(
         [python, "-I", str(root / "tools/checker_bootstrap.py"),
          "verify-native", "--tool", tool, "--python", python],
-        check=True,
     )
-    subprocess.run(
+    run_render_command(
         [tool, "library", "validate", str(root), "--compile", "--python", python],
-        check=True,
     )
 
     for shader_id in shader_ids:
         time = preview_times.get(shader_id, DEFAULT_TIME)
         rendered = scratch / shader_id
-        subprocess.run(
+        run_render_command(
             [tool, "library", "render", str(root), "shader", shader_id,
              "--times", str(time), "--width", str(WIDTH), "--height", str(HEIGHT),
              "--output-dir", str(rendered), "--python", python],
-            check=True,
         )
         assembled = rendered / "source.metal"
         if not assembled.is_file():
@@ -1004,9 +1022,8 @@ def stage_render(root, shader_ids, preview_times, provenance, scratch):
         if len(images) != 1:
             raise ValueError(f"{shader_id}: native renderer did not produce exactly one PNG")
         preview = scratch / f"{shader_id}.webp"
-        subprocess.run(
+        run_render_command(
             [encoder, "-quiet", "-q", "85", "-sharp_yuv", str(images[0]), "-o", str(preview)],
-            check=True,
         )
         provenance[shader_id] = {
             "sourceSha256": file_hash(assembled),

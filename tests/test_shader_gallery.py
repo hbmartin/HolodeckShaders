@@ -44,6 +44,13 @@ class DelegatingStdout:
         return self.stream.flush()
 
 
+def delegate_call(callback):
+    def wrapper(*args):
+        return callback(*args)
+
+    return wrapper
+
+
 def stack_names(frame):
     names = []
     while frame is not None:
@@ -901,38 +908,6 @@ sys.exit(1)
         self.assertIn("unknown indexed shaders: unlisted", content)
 
 
-class SignalHandlerCodeTests(unittest.TestCase):
-    def test_finds_the_code_each_kind_of_python_handler_runs(self):
-        class Deadline:
-            def expire(self, signum, frame):
-                pass
-
-            def __call__(self, signum, frame):
-                pass
-
-        def expire(signum, frame, *, reason):
-            pass
-
-        deadline = Deadline()
-        self.addCleanup(signal.signal, signal.SIGUSR1, signal.getsignal(signal.SIGUSR1))
-        for handler, code in (
-            (expire, expire.__code__),
-            (deadline.expire, Deadline.expire.__code__),
-            (functools.partial(expire, reason="host"), expire.__code__),
-            (functools.partial(deadline.expire), Deadline.expire.__code__),
-            (deadline, Deadline.__call__.__code__),
-        ):
-            with self.subTest(handler=handler):
-                signal.signal(signal.SIGUSR1, handler)
-                self.assertIn(code, GALLERY["signal_handler_codes"]())
-
-    def test_dispositions_and_builtins_have_no_handler_code(self):
-        # A disposition's class is an enum, whose metaclass defines a Python __call__.
-        for handler in (None, signal.SIG_DFL, signal.SIG_IGN, signal.default_int_handler, print):
-            with self.subTest(handler=handler):
-                self.assertIsNone(GALLERY["signal_handler_code"](handler))
-
-
 class NativeCommandOutputTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -967,6 +942,50 @@ class NativeCommandOutputTests(unittest.TestCase):
         self.assertEqual(stdout.buffer.getvalue(), b"done\n")
         self.assertEqual(list(self.scratch.iterdir()), [holder_pid])
 
+    def test_background_writes_during_forwarding_preserve_the_snapshot(self):
+        chunk_size = GALLERY["NATIVE_STDOUT_CHUNK_SIZE"]
+        release = self.scratch / "release"
+        wrote = self.scratch / "wrote"
+        descendant = """
+import os, sys, time
+from pathlib import Path
+
+release, wrote = map(Path, sys.argv[1:3])
+deadline = time.monotonic() + 10
+while not release.exists():
+    if time.monotonic() >= deadline:
+        raise SystemExit('forwarding never started')
+    time.sleep(0.01)
+os.lseek(1, int(sys.argv[3]), os.SEEK_SET)
+os.write(1, b'late diagnostics')
+wrote.touch()
+"""
+        script = """
+import subprocess, sys
+
+chunk_size = int(sys.argv[1])
+for letter in (b'A', b'B', b'C'):
+    sys.stdout.buffer.write(letter * chunk_size)
+sys.stdout.buffer.flush()
+subprocess.Popen([sys.executable, '-I', '-c', *sys.argv[2:]])
+"""
+
+        class SynchronizedBuffer(io.BytesIO):
+            def write(self, data):
+                if self.tell() == 0:
+                    release.touch()
+                    deadline = time.monotonic() + 5
+                    while not wrote.exists():
+                        if time.monotonic() >= deadline:
+                            raise AssertionError("background process did not write during forwarding")
+                        time.sleep(0.01)
+                return super().write(data)
+
+        stdout = io.TextIOWrapper(SynchronizedBuffer())
+        self.run_command(script, chunk_size, descendant, release, wrote, chunk_size, stdout=stdout)
+        expected = b"".join(letter * chunk_size for letter in (b"A", b"B", b"C"))
+        self.assertEqual(stdout.buffer.getvalue(), expected)
+
     def test_native_stdout_is_forwarded_unchanged(self):
         output = "Validated\n/Users/josé/frame.png\n".encode() + b"caf\xe9\n"
         script = "import sys\nsys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))\n"
@@ -980,6 +999,53 @@ class NativeCommandOutputTests(unittest.TestCase):
         text_stdout = io.StringIO()
         self.run_command(script, output.hex(), stdout=text_stdout)
         self.assertEqual(text_stdout.getvalue(), "Validated\n/Users/josé/frame.png\ncaf�\n")
+
+    def test_short_binary_writes_are_retried(self):
+        class ShortBuffer(io.BytesIO):
+            def write(self, data):
+                return super().write(data[:3])
+
+        stdout = io.TextIOWrapper(ShortBuffer())
+        self.run_command("import sys\nsys.stdout.buffer.write(b'caf\\xe9 native output\\n')", stdout=stdout)
+        self.assertEqual(stdout.buffer.getvalue(), b"caf\xe9 native output\n")
+
+    def test_native_output_uses_a_tee_wrapper_write(self):
+        class Tee(DelegatingStdout):
+            def __init__(self, stream, mirror):
+                super().__init__(stream)
+                self.mirror = mirror
+
+            def __getattr__(self, name):
+                return getattr(self.stream, name)
+
+            def write(self, text):
+                self.mirror.write(text)
+                return super().write(text)
+
+        primary = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        mirror = io.StringIO()
+        self.run_command("print('native output')", stdout=Tee(primary, mirror))
+        self.assertEqual(primary.buffer.getvalue(), b"native output\n")
+        self.assertEqual(mirror.getvalue(), "native output\n")
+
+    def test_text_forwarding_decodes_across_chunks_and_at_eof(self):
+        chunk_size = GALLERY["NATIVE_STDOUT_CHUNK_SIZE"]
+        output = b"a" * (chunk_size - 1) + "é".encode() + b"b" * chunk_size + b"\xf0\x9f"
+        fixture = self.scratch / "native-output"
+        fixture.write_bytes(output)
+        writes = []
+        stdout = SimpleNamespace(write=writes.append, flush=lambda: None)
+        script = "from pathlib import Path\nimport sys\nsys.stdout.buffer.write(Path(sys.argv[1]).read_bytes())"
+        self.run_command(script, fixture, stdout=stdout)
+        self.assertGreater(len(writes), 1)
+        self.assertLessEqual(max(map(len, writes)), chunk_size + 1)
+        self.assertEqual("".join(writes), output.decode("utf-8", errors="replace"))
+
+    def test_empty_native_output_does_not_write_or_flush(self):
+        stdout = mock.Mock(spec=io.StringIO)
+        self.run_command("pass", stdout=stdout)
+        stdout.write.assert_not_called()
+        stdout.flush.assert_not_called()
 
     def test_failed_command_forwards_its_output_before_raising(self):
         stdout = io.StringIO()
@@ -1690,6 +1756,33 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 self.native.assert_called()
                 self.assert_provenance_rebuilt()
 
+    def test_stdout_wrapper_sharing_handler_code_can_fail_quietly(self):
+        def expire(signum, frame):
+            raise TimeoutError("host deadline elapsed")
+
+        handler = delegate_call(expire)
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, handler))
+        closed = io.StringIO()
+        closed.close()
+        stdout = SimpleNamespace(write=delegate_call(closed.write), flush=closed.flush)
+        self.assertIs(stdout.write.__code__, handler.__code__)
+        self.run_render(stdout=stdout, native_output=b"Validated fixture library\n")
+        self.assert_provenance_rebuilt()
+
+    def test_healthy_stdout_does_not_inspect_host_handler_attributes(self):
+        class Deadline:
+            @property
+            def __code__(self):
+                raise ValueError("handler metadata is unavailable")
+
+            def __call__(self, signum, frame):
+                raise TimeoutError("host deadline elapsed")
+
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, Deadline()))
+        self.run_render(native_output=b"Validated fixture library\n")
+        self.assertIn("Validated fixture library\n", self.stdout.getvalue())
+        self.assert_provenance_rebuilt()
+
     def test_busy_probe_confirms_a_read_only_descriptor_can_lock_before_native_work(self):
         original = self.gallery_snapshot()
         original_open = os.open
@@ -1728,9 +1821,9 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         original = self.gallery_snapshot()
         main_thread = threading.main_thread().ident
         notice_frames = {"write_render_stdout", "wait_for_render_lock"}
-        write_render_stdout = GALLERY["write_render_stdout"]
-        source, first_line = inspect.getsourcelines(write_render_stdout)
-        stream_write_line = first_line + next(number for number, line in enumerate(source) if "stream.write(" in line)
+        try_stdout_call = GALLERY["try_stdout_call"]
+        source, first_line = inspect.getsourcelines(try_stdout_call)
+        stream_write_line = first_line + next(number for number, line in enumerate(source) if "getattr(stream" in line)
         # The handler runs in the frame whose write blocked: render's own, or a Python wrapper's.
         for exception_type, wrapped in itertools.product((TimeoutError, ValueError), (False, True)):
             with self.subTest(exception=exception_type.__name__, wrapped=wrapped), contextlib.ExitStack() as cleanup:
@@ -1749,7 +1842,7 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                         return False
                     if wrapped:
                         return frame.f_code is DelegatingStdout.write.__code__
-                    return frame.f_code is write_render_stdout.__code__ and frame.f_lineno == stream_write_line
+                    return frame.f_code is try_stdout_call.__code__ and frame.f_lineno == stream_write_line
 
                 def expire_during_notice():
                     # A signal that arrives just before the write blocks does not interrupt it, so repeat
@@ -1799,6 +1892,70 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 self.assertEqual(list((self.root / ".cache/gallery").iterdir()), [])
                 probe = self.probe_lock()
                 self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    def test_wrapped_host_deadlines_during_wait_notice_cancel_publication(self):
+        original_flock = fcntl.flock
+        nonblocking = fcntl.LOCK_EX | fcntl.LOCK_NB
+        original = self.gallery_snapshot()
+        notice = self.WAIT_NOTICE
+
+        class SignalOnWait(io.StringIO):
+            def write(self, text):
+                if text.startswith(notice):
+                    signal.raise_signal(signal.SIGALRM)
+                return super().write(text)
+
+        def expire(signum, frame, *, reason="host deadline elapsed"):
+            raise TimeoutError(reason)
+
+        def expire_with_prefix(reason, *args, log=False):
+            expire(*args, reason=reason)
+
+        class Deadline:
+            @staticmethod
+            def __call__(signum, frame):
+                expire(signum, frame)
+
+        for label, handler in (
+            ("decorator", delegate_call(expire)),
+            ("partial", functools.partial(expire_with_prefix, "host deadline elapsed")),
+            ("staticmethod", Deadline()),
+            ("lru_cache", functools.lru_cache()(expire)),
+        ):
+            with self.subTest(handler=label), contextlib.ExitStack() as cleanup:
+                attempts = []
+
+                def flock(descriptor, operation):
+                    attempts.append(operation)
+                    if attempts == [nonblocking, fcntl.LOCK_UN, nonblocking]:
+                        raise BlockingIOError(errno.EWOULDBLOCK, "Resource temporarily unavailable")
+                    return original_flock(descriptor, operation)
+
+                cleanup.callback(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, handler))
+                cleanup.enter_context(mock.patch.object(fcntl, "flock", flock))
+                with self.assertRaisesRegex(TimeoutError, "host deadline elapsed"):
+                    self.run_render(stdout=SignalOnWait())
+
+                self.assertEqual(attempts, [nonblocking, fcntl.LOCK_UN, nonblocking])
+                self.native.assert_called()
+                self.assertEqual(self.gallery_snapshot(), original)
+                self.assertFalse(self.temporary_outputs())
+
+    def test_host_deadline_on_final_status_propagates_after_publication(self):
+        class SignalOnFinalStatus(io.StringIO):
+            def write(self, text):
+                if text.startswith("Rendered "):
+                    signal.raise_signal(signal.SIGALRM)
+                return super().write(text)
+
+        def expire(signum, frame):
+            raise TimeoutError("host deadline elapsed")
+
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expire))
+        with self.assertRaisesRegex(TimeoutError, "host deadline elapsed"):
+            self.run_render(stdout=SignalOnFinalStatus())
+        self.assert_provenance_rebuilt()
+        self.assertFalse(self.temporary_outputs())
 
     def test_render_stops_publishing_when_the_lock_file_is_replaced(self):
         replaced_error = r"^gallery/\.render\.lock: lock file was replaced while this render was running"
@@ -3811,8 +3968,11 @@ else:
 
     def test_directory_sync_failure_warns_after_installing_outputs(self):
         warnings = []
+        original_fcntl = fcntl.fcntl
 
-        def full_sync(descriptor, command):
+        def full_sync(descriptor, command, *args):
+            if command != fcntl.F_FULLFSYNC:
+                return original_fcntl(descriptor, command, *args)
             if stat.S_ISDIR(os.fstat(descriptor).st_mode):
                 raise OSError(errno.EIO, "I/O error")
 
@@ -3887,6 +4047,7 @@ else:
     def test_provenance_write_flush_sync_or_close_failure_preserves_installed_stills(self):
         original_entries = set(self.manifest.parent.iterdir())
         original_provenance = self.manifest.read_bytes()
+        original_fcntl = fcntl.fcntl
 
         def open_provenance(*args, **kwargs):
             stream = open(*args, **kwargs)
@@ -3904,7 +4065,9 @@ else:
                 target.close.side_effect = fail_close
             return target
 
-        def full_sync(descriptor, command):
+        def full_sync(descriptor, command, *args):
+            if command != fcntl.F_FULLFSYNC:
+                return original_fcntl(descriptor, command, *args)
             # Fail only the provenance file's sync, so this subtest cannot pass on another flush.
             if operation == "sync" and stat.S_ISREG(os.fstat(descriptor).st_mode):
                 raise OSError(errno.ENOSPC, "disk full")

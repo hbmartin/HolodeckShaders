@@ -6,9 +6,9 @@ import codecs
 from contextlib import contextmanager, ExitStack, nullcontext, suppress
 import errno
 import fcntl
-import functools
 import hashlib
 import html
+import inspect
 import io
 import json
 import os
@@ -26,7 +26,6 @@ import tempfile
 import termios
 import threading
 from time import monotonic
-import types
 
 
 REPOSITORY = "https://github.com/hbmartin/HolodeckShaders"
@@ -37,6 +36,7 @@ STEP_SUMMARY_LIMIT = 1024 * 1024
 CHECKER_SUMMARY_LIMIT = 2 * 1024
 CHECKER_SUMMARY_HEAD = 512
 CHECKER_TIMEOUT = 30
+NATIVE_STDOUT_CHUNK_SIZE = 64 * 1024
 # Seconds render allows for warning output when stopping.
 STOP_WARNING_TIMEOUT = 1
 # Seconds between checks for a held stop signal while render waits for warning output.
@@ -470,93 +470,96 @@ def warn_quietly(message):
             warn(message)
 
 
-def signal_handler_codes():
-    """Return the code objects of the Python signal handlers installed now."""
-    codes = set()
-    for signum in signal.valid_signals():
-        try:
-            handler = signal.getsignal(signum)
-        except (OSError, ValueError):
-            continue
-        code = signal_handler_code(handler)
-        if code is not None:
-            codes.add(code)
-    return codes
-
-
-def signal_handler_code(handler):
-    """Return the code object a handler runs, or None for a disposition or a builtin."""
-    if handler is None or isinstance(handler, int):
-        return None
-    while True:
-        if isinstance(handler, functools.partial):
-            handler = handler.func
-        elif isinstance(handler, types.MethodType):
-            handler = handler.__func__
-        else:
-            break
-    code = getattr(handler, "__code__", None)
-    if isinstance(code, types.CodeType):
-        return code
-    # A callable instance runs its class's __call__. Read the class itself, not its metaclass.
-    for owner in type(handler).__mro__:
-        call = vars(owner).get("__call__")
-        if call is not None:
-            code = getattr(call, "__code__", None)
-            return code if isinstance(code, types.CodeType) else None
-    return None
-
-
-def raised_by_signal_handler(traceback, handlers):
+def raised_by_signal_handler(traceback):
+    # Python calls the handler with (signum, interrupted_frame). Look at the actual
+    # dispatch so decorators and changes to the installed handlers do not obscure it.
+    interrupted = None
     while traceback is not None:
-        if traceback.tb_frame.f_code in handlers:
-            return True
+        frame = traceback.tb_frame
+        if interrupted is not None and frame.f_back is interrupted:
+            code = frame.f_code
+            arguments = frame.f_locals
+            positional = [arguments.get(name) for name in code.co_varnames[:code.co_argcount]]
+            if code.co_flags & inspect.CO_VARARGS:
+                varargs_name = code.co_varnames[code.co_argcount + code.co_kwonlyargcount]
+                varargs = arguments.get(varargs_name)
+                if type(varargs) is tuple:
+                    positional.extend(varargs)
+            for signum, argument in zip(positional, positional[1:]):
+                if argument is interrupted and type(signum) is int and signum in signal.valid_signals():
+                    return True
+        interrupted = frame
         traceback = traceback.tb_next
     return False
 
 
-@contextmanager
-def best_effort_stdout():
-    """Ignore stdout failures, but let an exception from a Python signal handler cancel the render."""
-    # A one-shot handler can reset itself before it raises.
-    handlers = signal_handler_codes()
+def try_stdout_call(stream, operation, *args):
+    """Return the call's success and result, propagating a host signal exception."""
     try:
-        yield
+        return True, getattr(stream, operation)(*args)
     except (OSError, ValueError) as error:
-        # A handler such as a host deadline can raise either type while a write is blocked. Its frame is
-        # in the traceback, whether the stream is built in or a Python wrapper.
-        if raised_by_signal_handler(error.__traceback__, handlers | signal_handler_codes()):
+        if raised_by_signal_handler(error.__traceback__):
             raise
+        return False, None
 
 
 def write_render_stdout(text, *, flush=False):
     stream = sys.stdout
     if stream is None:
         return
-    with best_effort_stdout():
-        stream.write(text)
-        if flush:
-            stream.flush()
+    written, _ = try_stdout_call(stream, "write", text)
+    if written and flush:
+        try_stdout_call(stream, "flush")
+
+
+def native_stdout_chunks(descriptor, size):
+    offset = 0
+    while offset < size:
+        chunk = os.pread(descriptor, min(size - offset, NATIVE_STDOUT_CHUNK_SIZE), offset)
+        if not chunk:
+            return
+        yield chunk
+        offset += len(chunk)
+
+
+def write_binary_stdout(buffer, chunk):
+    remaining = memoryview(chunk)
+    while remaining:
+        success, written = try_stdout_call(buffer, "write", remaining)
+        if not success or written is None or written <= 0:
+            return False
+        remaining = remaining[written:]
+    return True
 
 
 def forward_native_stdout(output):
     stream = sys.stdout
-    # Writing nothing must not flush a stdout that could block on a full pipe.
-    if stream is None or os.fstat(output.fileno()).st_size == 0:
+    if stream is None:
         return
-    output.seek(0)
-    with best_effort_stdout():
-        buffer = getattr(stream, "buffer", None)
-        if buffer is None:
-            # A text-only stream, such as io.StringIO or a wrapper without a binary buffer.
-            stream.write(output.read().decode("utf-8", errors="replace"))
-            stream.flush()
-        else:
-            # Native output, such as a frame path, need not be valid in the stream's encoding.
-            # Flush first so earlier status lines stay ahead of it.
-            stream.flush()
-            shutil.copyfileobj(output, buffer)
-            buffer.flush()
+    descriptor = output.fileno()
+    size = os.fstat(descriptor).st_size
+    # Writing nothing must not flush a stdout that could block on a full pipe.
+    if size == 0:
+        return
+    chunks = native_stdout_chunks(descriptor, size)
+    if type(stream) is io.TextIOWrapper:
+        # Flush earlier text before forwarding native bytes, which can use a different encoding.
+        flushed, _ = try_stdout_call(stream, "flush")
+        if not flushed:
+            return
+        buffer = stream.buffer
+        for chunk in chunks:
+            if not write_binary_stdout(buffer, chunk):
+                return
+        try_stdout_call(buffer, "flush")
+        return
+
+    # A wrapper can expose its underlying buffer without using it for the wrapper's writes.
+    for text in codecs.iterdecode(chunks, "utf-8", errors="replace"):
+        written, _ = try_stdout_call(stream, "write", text)
+        if not written:
+            return
+    try_stdout_call(stream, "flush")
 
 
 def print_status(message, *, flush=False):
@@ -1059,6 +1062,9 @@ def run_render_command(command, scratch):
     # A file gives the child a stdout that stays writable even if the gallery's own reader goes away.
     # Render waits for the child to exit, not for a background process that inherited the file to close it.
     with tempfile.TemporaryFile(dir=scratch) as output:
+        descriptor = output.fileno()
+        flags = fcntl.fcntl(descriptor, fcntl.F_GETFL)
+        fcntl.fcntl(descriptor, fcntl.F_SETFL, flags | os.O_APPEND)
         result = subprocess.run(command, stdout=output)
         forward_native_stdout(output)
     result.check_returncode()

@@ -56,6 +56,9 @@ DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DUPLICATE_TIMESTAMP = object()
 # An argument that a signal handler deleted before it raised.
 UNBOUND = object()
+# A partial argument that the next call fills, from Python 3.14.
+PARTIAL_PLACEHOLDER = getattr(functools, "Placeholder", object())
+PARTIAL_GET = inspect.getattr_static(functools.partial, "__get__", None)
 # The most exception links and handler wrappers render follows when it looks for a handler exception.
 INSPECTION_LIMIT = 64
 SHADER_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -477,48 +480,126 @@ def installed_signal_handlers():
     return [signal.getsignal(signum) for signum in signal.valid_signals()]
 
 
+def static_attribute(value, name):
+    """Read an attribute without running Python code that the value or its type defines."""
+    attribute = inspect.getattr_static(value, name, None)
+    if type(attribute) not in (types.MemberDescriptorType, types.GetSetDescriptorType):
+        return attribute
+    # A slot or C getter holds the value, as for staticmethod.__wrapped__ or a C wrapper's __wrapped__.
+    try:
+        return attribute.__get__(value, type(value))
+    except Exception as error:
+        # An empty slot raises AttributeError. A Python handler interrupting this read leaves another frame.
+        if error.__traceback__.tb_next is not None:
+            raise
+        return None
+
+
+def binds_as_method(call):
+    """Whether a __call__ found on a class receives the instance before the call's arguments."""
+    get = inspect.getattr_static(type(call), "__get__", None)
+    if get is None:
+        return False
+    # functools.partial binds as a method from Python 3.14. Its earlier __get__ returns the partial itself.
+    return get is not PARTIAL_GET or sys.version_info >= (3, 14)
+
+
+def receiver_bindings(receiver, bindings):
+    """Return the bindings of a function that the call runs with the receiver first."""
+    shifted = tuple(
+        (key + 1 if type(key) is int else key, value, stored) for key, value, stored in bindings
+    )
+    return ((0, receiver, False), *shifted)
+
+
+def partial_bindings(callback, bindings):
+    """Return the bindings of the function that a partial runs with its stored arguments."""
+    arguments = functools.partial.args.__get__(callback)
+    keywords = functools.partial.keywords.__get__(callback)
+    holes = [position for position, value in enumerate(arguments) if value is PARTIAL_PLACEHOLDER]
+
+    def position_in_function(position):
+        # The call's first arguments fill any placeholders, and the rest follow the stored arguments.
+        return holes[position] if position < len(holes) else len(arguments) + position - len(holes)
+
+    shifted = tuple(
+        (position_in_function(key) if type(key) is int else key, value, stored) for key, value, stored in bindings
+    )
+    stored_positions = tuple(
+        (position, value, True) for position, value in enumerate(arguments) if value is not PARTIAL_PLACEHOLDER
+    )
+    # A keyword passed to the partial replaces the one it stores.
+    passed = {key for key, _, _ in bindings if type(key) is str}
+    stored_keywords = tuple((name, value, True) for name, value in keywords.items() if name not in passed)
+    return (*stored_positions, *stored_keywords, *shifted)
+
+
 def callable_functions(callables):
-    """Yield the Python functions and bound receivers that a callable can run."""
-    pending = [(callback, None) for callback in callables if callable(callback)]
+    """Yield the Python functions that a callable can run, with the arguments that the callable binds.
+
+    Each binding is a (key, value, stored) triple. The key is a positional index or a parameter name.
+    Stored arguments come from a partial, and receivers from method binding.
+    """
+    pending = [(callback, ()) for callback in callables if callable(callback)]
     seen = {}
     while pending and len(seen) < INSPECTION_LIMIT:
-        callback, receiver = pending.pop()
-        key = (id(callback), id(receiver))
+        callback, bindings = pending.pop()
+        key = (id(callback), tuple((name, id(value), stored) for name, value, stored in bindings))
         if key in seen:
             continue
-        seen[key] = (callback, receiver)
+        # Keep the objects alive so their ids are not reused while the walk continues.
+        seen[key] = (callback, bindings)
         callback_type = type(callback)
         if issubclass(callback_type, functools.partial):
-            pending.append((functools.partial.func.__get__(callback), receiver))
+            pending.append((functools.partial.func.__get__(callback), partial_bindings(callback, bindings)))
             continue
         if callback_type is types.MethodType:
-            pending.append((callback.__func__, callback.__self__))
+            pending.append((callback.__func__, receiver_bindings(callback.__self__, bindings)))
             continue
         if callback_type is types.FunctionType:
-            yield callback, receiver
+            yield callback, bindings
         else:
             call = inspect.getattr_static(callback_type, "__call__", None)
             if type(call) is staticmethod:
-                pending.append((call.__func__, None))
+                pending.append((call.__func__, bindings))
             elif type(call) is classmethod:
-                pending.append((call.__func__, callback_type))
+                pending.append((call.__func__, receiver_bindings(callback_type, bindings)))
             elif callable(call) and type(call) not in (types.MethodDescriptorType, types.WrapperDescriptorType):
-                # A Python __call__ can itself be a descriptor, such as an lru_cache wrapper.
-                bound = inspect.getattr_static(type(call), "__get__", None) is not None
-                pending.append((call, callback if bound else None))
-        wrapped = inspect.getattr_static(callback, "__wrapped__", None)
+                # A Python __call__ can itself be a descriptor, such as an lru_cache wrapper or a partial.
+                if binds_as_method(call):
+                    pending.append((call, receiver_bindings(callback, bindings)))
+                else:
+                    pending.append((call, bindings))
+        # A wrapper without a Python frame of its own, such as a staticmethod object, still names its function.
+        wrapped = static_attribute(callback, "__wrapped__")
         if callable(wrapped):
-            pending.append((wrapped, receiver))
+            pending.append((wrapped, bindings))
 
 
-def matches_callable_frame(frame, arguments, function, receiver):
-    if frame.f_code is not function.__code__ or frame.f_globals is not function.__globals__:
+def matches_callable_frame(frame, arguments, function, bindings, *, strict=False):
+    """Whether the frame runs the function as the callable would call it.
+
+    Receivers must match. When strict, the arguments that a partial stores must match too.
+    """
+    code = function.__code__
+    if frame.f_code is not code or frame.f_globals is not function.__globals__:
         return False
-    if receiver is not None and arguments and arguments[0] is not UNBOUND and arguments[0] is not receiver:
-        return False
-    # Different invocations of the same decorator can produce functions with identical code.
     local_values = frame.f_locals
-    for name, cell in zip(function.__code__.co_freevars, function.__closure__ or ()):
+    parameters = code.co_varnames[:code.co_argcount + code.co_kwonlyargcount]
+    for key, value, stored in bindings:
+        # A handler can replace a stored argument, such as a message, before it raises.
+        if stored and not strict:
+            continue
+        if type(key) is int:
+            current = arguments[key] if key < len(arguments) else UNBOUND
+        elif key in parameters:
+            current = local_values.get(key, UNBOUND)
+        else:
+            continue
+        if current is not UNBOUND and current is not value:
+            return False
+    # Different invocations of the same decorator can produce functions with identical code.
+    for name, cell in zip(code.co_freevars, function.__closure__ or ()):
         if name not in local_values:
             return False
         try:
@@ -533,13 +614,17 @@ def matches_callable_frame(frame, arguments, function, receiver):
     return True
 
 
-def exception_chain(error, earlier_error):
-    """Yield the error and the exceptions it carries as its cause or context."""
+def exception_chain(error, earlier):
+    """Yield the error and the exceptions it carries as its cause or context, except an earlier one."""
+    earlier_error, earlier_traceback = earlier
     pending = [error]
     seen = {}
     while pending and len(seen) < INSPECTION_LIMIT:
         exception = pending.pop()
-        if exception is None or exception is earlier_error or id(exception) in seen:
+        if exception is None or id(exception) in seen:
+            continue
+        # Raising the earlier exception again adds to its traceback, so the call raised it too.
+        if exception is earlier_error and BaseException.__traceback__.__get__(exception) is earlier_traceback:
             continue
         seen[id(exception)] = exception
         yield exception
@@ -556,13 +641,13 @@ def runs_within(frame, ancestors):
     return False
 
 
-def tracebacks_in_call(error, earlier_error):
+def tracebacks_in_call(error, earlier):
     """Yield traceback suffixes that reach the failing I/O call."""
     traceback = BaseException.__traceback__.__get__(error)
     if traceback is None:
         return
     call_frames = {traceback.tb_frame}
-    pending = [BaseException.__traceback__.__get__(exception) for exception in exception_chain(error, earlier_error)]
+    pending = [BaseException.__traceback__.__get__(exception) for exception in exception_chain(error, earlier)]
     while pending:
         unrelated = []
         for traceback in pending:
@@ -600,20 +685,23 @@ def positional_arguments(frame):
 
 def called_with_signal(arguments, interrupted, traceback_callers):
     """Whether the arguments hold the signal number and interrupted frame that Python passes a handler."""
+    # A handler can convert the number to an int subclass, such as signal.Signals. Reading the int value
+    # runs none of the subclass's own methods.
     return any(
-        type(signum) in (int, signal.Signals)
+        issubclass(type(signum), int)
+        and type(signum) is not bool
         and type(frame) is types.FrameType
-        and signum in signal.valid_signals()
+        and int.__index__(signum) in signal.valid_signals()
         and (frame in traceback_callers or runs_within(interrupted, {frame}))
         for signum, frame in zip(arguments, arguments[1:])
     )
 
 
-def raised_by_signal_handler(error, earlier_error, handlers_before, operation):
+def raised_by_signal_handler(error, earlier, handlers_before, operation):
     """Whether a Python signal handler raised the error, or an exception the error carries."""
     handlers = None
     operation_functions = None
-    for frames in tracebacks_in_call(error, earlier_error):
+    for frames in tracebacks_in_call(error, earlier):
         traceback_callers = set()
         for interrupted, frame in zip(frames, frames[1:]):
             traceback_callers.add(interrupted)
@@ -627,8 +715,9 @@ def raised_by_signal_handler(error, earlier_error, handlers_before, operation):
             if handlers is None:
                 handlers = list(callable_functions([*handlers_before, *installed_signal_handlers()]))
                 operation_functions = list(callable_functions([operation]))
+            # A frame that the failing operation runs with its own stored arguments is not a handler's.
             if any(matches_callable_frame(frame, arguments, *callback) for callback in handlers) and not any(
-                matches_callable_frame(frame, arguments, *callback) for callback in operation_functions
+                matches_callable_frame(frame, arguments, *callback, strict=True) for callback in operation_functions
             ):
                 return True
     return False
@@ -637,14 +726,18 @@ def raised_by_signal_handler(error, earlier_error, handlers_before, operation):
 def try_forwarding_call(operation, *args, method=None):
     """Return the call's success and result, propagating an exception from a Python signal handler."""
     earlier_error = sys.exc_info()[1]
+    earlier = (earlier_error, None if earlier_error is None else BaseException.__traceback__.__get__(earlier_error))
     # A one-shot handler can replace itself before it raises.
     handlers = installed_signal_handlers()
     try:
         if method is not None:
             operation = getattr(operation, method)
         return True, operation(*args)
+    except TimeoutError:
+        # A host deadline must reach the host even when render cannot trace it to a handler.
+        raise
     except (OSError, ValueError) as error:
-        if raised_by_signal_handler(error, earlier_error, handlers, operation):
+        if raised_by_signal_handler(error, earlier, handlers, operation):
             raise
         return False, None
 
@@ -676,10 +769,11 @@ def write_binary_stdout(buffer, data):
         success, written = try_forwarding_call(buffer, data, method="write")
         if not success:
             return False
-        if written is None and isinstance(buffer, io.RawIOBase):
-            # The descriptor is non-blocking and would block.
+        # Reading the types runs no __class__ property that the stream or its result defines.
+        if written is None and issubclass(type(buffer), io.RawIOBase):
+            # A raw stream returns None when a non-blocking write would block.
             return False
-        if not isinstance(written, int) or isinstance(written, bool):
+        if not issubclass(type(written), int) or type(written) is bool:
             return True
         written = int.__index__(written)
         if written >= len(data):

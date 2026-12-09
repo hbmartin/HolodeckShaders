@@ -900,7 +900,8 @@ class RenderRecoveryTests(unittest.TestCase):
         self.addCleanup(lambda: self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []), signal_mask))
 
     def run_render(self, selected=None, *, omit_source=False, during_native=None, stdout=None, stderr=None):
-        def fake_run(command, *, check):
+        def fake_run(command, *, stdout):
+            self.assertEqual(stdout, subprocess.PIPE)
             if during_native is not None:
                 during_native()
             if command[1:3] == ["library", "render"]:
@@ -911,6 +912,7 @@ class RenderRecoveryTests(unittest.TestCase):
                     (output / "source.metal").write_bytes(b"rendered Metal source")
             if command[0] == "/test/cwebp":
                 Path(command[-1]).write_bytes(b"encoded still")
+            return subprocess.CompletedProcess(command, 0, stdout=b"")
 
         self.native = mock.Mock(side_effect=fake_run)
         if stdout is None:
@@ -1597,30 +1599,46 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         self.native.assert_not_called()
         self.assertEqual(self.gallery_snapshot(), original)
 
-    def test_wait_notice_output_errors_do_not_fail_render(self):
+    def test_host_deadline_during_wait_notice_cancels_publication(self):
         original_flock = fcntl.flock
-        original_print = print
-        notices = []
+        nonblocking = fcntl.LOCK_EX | fcntl.LOCK_NB
+        original = self.gallery_snapshot()
+        for exception_type in (TimeoutError, ValueError):
+            with self.subTest(exception=exception_type.__name__), contextlib.ExitStack() as cleanup:
+                attempts = []
+                interrupted = []
+                reader, writer = os.pipe()
+                pipe_reader = cleanup.enter_context(os.fdopen(reader, "rb"))
+                stdout = cleanup.enter_context(io.TextIOWrapper(os.fdopen(writer, "wb", buffering=0), write_through=True))
 
-        def flock(descriptor, operation):
-            if operation == fcntl.LOCK_EX | fcntl.LOCK_NB:
-                raise BlockingIOError(errno.EWOULDBLOCK, "Resource temporarily unavailable")
-            return original_flock(descriptor, operation)
+                def flock(descriptor, operation):
+                    attempts.append(operation)
+                    if attempts == [nonblocking, fcntl.LOCK_UN, nonblocking]:
+                        self.fill_output_pipe(writer)
+                        signal.setitimer(signal.ITIMER_REAL, 0.1)
+                        raise BlockingIOError(errno.EWOULDBLOCK, "Resource temporarily unavailable")
+                    return original_flock(descriptor, operation)
 
-        def closed_pipe_print(*args, **kwargs):
-            if args and str(args[0]).startswith("Waiting for another gallery render"):
-                notices.append(args[0])
-                raise BrokenPipeError(errno.EPIPE, "Broken pipe")
-            return original_print(*args, **kwargs)
+                def deadline(signum, frame):
+                    interrupted.append(frame.f_code.co_name)
+                    # Let a regressed render finish instead of blocking again on its final status write.
+                    pipe_reader.close()
+                    raise exception_type("host deadline elapsed")
 
-        # The notice is neither reported as a lock error nor allowed to fail the render, including after native work.
-        with mock.patch.object(fcntl, "flock", flock):
-            with mock.patch.dict(self.render.__globals__, {"print": closed_pipe_print}):
-                self.run_render()
+                cleanup.callback(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, deadline))
+                cleanup.callback(signal.setitimer, signal.ITIMER_REAL, *signal.setitimer(signal.ITIMER_REAL, 0))
+                cleanup.enter_context(mock.patch.object(fcntl, "flock", flock))
+                with self.assertRaisesRegex(exception_type, "host deadline elapsed"):
+                    self.run_render(stdout=stdout)
 
-        self.assertEqual(notices, [self.WAIT_NOTICE] * 2)
-        self.native.assert_called()
-        self.assert_provenance_rebuilt()
+                self.assertEqual(interrupted, ["write_render_stdout"])
+                self.assertEqual(attempts, [nonblocking, fcntl.LOCK_UN, nonblocking])
+                self.native.assert_called()
+                self.assertEqual(self.gallery_snapshot(), original)
+                self.assertFalse(self.temporary_outputs())
+                self.assertEqual(list((self.root / ".cache/gallery").iterdir()), [])
+                probe = self.probe_lock()
+                self.assertEqual(probe.returncode, 0, probe.stderr)
 
     def test_render_stops_publishing_when_the_lock_file_is_replaced(self):
         replaced_error = r"^gallery/\.render\.lock: lock file was replaced while this render was running"
@@ -2990,6 +3008,94 @@ except RuntimeError as error:
                     self.assertEqual(error_output, "")
                     self.assert_provenance_rebuilt()
                 self.assertFalse(self.temporary_outputs())
+
+    NATIVE_STDOUT_PROBE = """
+import os
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+if Path(sys.argv[0]).name == "cwebp":
+    Path(args[args.index("-o") + 1]).write_bytes(b"encoded still")
+elif args[:2] == ["library", "validate"]:
+    assert "--compile" in args
+    mode = os.environ["GALLERY_TEST_STDOUT"]
+    if mode == "closes-during-native":
+        print("Validation ready", file=sys.stderr, flush=True)
+        if sys.stdin.buffer.read(1) != b"g":
+            raise RuntimeError("Validation was not released")
+    if mode == "native-failure":
+        print("Native compiler failed", file=sys.stderr)
+        raise SystemExit(2)
+    print("Validated fixture library")
+elif args[:2] == ["library", "render"]:
+    output = Path(args[args.index("--output-dir") + 1])
+    output.mkdir()
+    (output / "source.metal").write_bytes(b"rendered Metal source")
+    (output / "frame.png").write_bytes(b"rendered frame")
+    print(output / "frame.png")
+else:
+    raise SystemExit(f"Unexpected native arguments: {args}")
+"""
+
+    def test_cli_native_stdout_is_best_effort(self):
+        self.index = {"shaders": ["aurora"], "defaultShaderID": "aurora"}
+        (self.root / "index.json").write_text(json.dumps(self.index), encoding="utf-8")
+        tools = self.root / "tools"
+        tools.mkdir()
+        gallery_cli = tools / "shader_gallery.py"
+        shutil.copyfile(ROOT / "tools/shader_gallery.py", gallery_cli)
+        (tools / "checker_bootstrap.py").write_text(
+            'import sys\nassert sys.argv[1] == "verify-native"\n', encoding="utf-8",
+        )
+        for name in ("holodeck-shader-tool", "cwebp"):
+            tool = tools / name
+            tool.write_text(f"#!{sys.executable}\n{self.NATIVE_STDOUT_PROBE}", encoding="utf-8")
+            tool.chmod(0o755)
+
+        for mode in ("readable", "already-closed", "closes-during-native", "native-failure"):
+            with self.subTest(stdout=mode), contextlib.ExitStack() as cleanup:
+                self.manifest.write_text("{}", encoding="utf-8")
+                self.preview.write_bytes(b"old still")
+                original = self.gallery_snapshot()
+                stdout = subprocess.PIPE
+                if mode in ("already-closed", "native-failure"):
+                    reader, writer = os.pipe()
+                    os.close(reader)
+                    stdout = cleanup.enter_context(os.fdopen(writer, "wb"))
+                env = dict(os.environ, PATH=os.pathsep.join((str(tools), os.environ.get("PATH", ""))),
+                           GALLERY_TEST_STDOUT=mode)
+                process = cleanup.enter_context(subprocess.Popen(
+                    [sys.executable, "-I", "-B", str(gallery_cli), "render"], env=env,
+                    stdin=subprocess.PIPE, stdout=stdout, stderr=subprocess.PIPE,
+                ))
+                cleanup.callback(process.kill)
+                release = None
+                if mode == "closes-during-native":
+                    self.assertTrue(select.select([process.stderr], [], [], 5)[0], "Native command did not start")
+                    self.assertEqual(process.stderr.readline(), b"Validation ready\n")
+                    process.stdout.close()
+                    release = b"g"
+                output, error = process.communicate(release, timeout=10)
+
+                if mode == "native-failure":
+                    self.assertEqual(process.returncode, 1, error)
+                    self.assertIn(b"Native compiler failed", error)
+                    self.assertIn(b"returned non-zero exit status 2", error)
+                    self.assertNotIn(b"Exception ignored", error)
+                    self.assertEqual(self.gallery_snapshot(), original)
+                else:
+                    self.assertEqual(process.returncode, 0, error)
+                    self.assertEqual(error, b"")
+                    self.assert_provenance_rebuilt()
+                    if mode == "readable":
+                        tool_path, validated, frame_path, rendered = output.decode().splitlines()
+                        self.assertEqual(tool_path, f"Using Holodeck shader tool: {tools / 'holodeck-shader-tool'}")
+                        self.assertEqual(validated, "Validated fixture library")
+                        self.assertTrue(frame_path.endswith("/aurora/frame.png"))
+                        self.assertEqual(rendered, f"Rendered 1 gallery stills in {self.preview.parent.resolve()}")
+                self.assertFalse(self.temporary_outputs())
+                self.assertEqual(list((self.root / ".cache/gallery").iterdir()), [])
 
     def test_cli_exits_on_ctrl_c_while_flushing_a_full_stdout(self):
         # Python's flush at exit would ignore Ctrl-C, so the CLI flushes stdout itself.

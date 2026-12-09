@@ -53,8 +53,6 @@ RENDER_LOCK_RESTORE_INSTRUCTIONS = (
 TERMINATION_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DUPLICATE_TIMESTAMP = object()
-# The most exception links render follows when it looks for a handler exception.
-INSPECTION_LIMIT = 64
 SHADER_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 KEY_REPR = reprlib.Repr()
 KEY_REPR.maxstring = 120
@@ -469,68 +467,11 @@ def warn_quietly(message):
             warn(message)
 
 
-def installed_signal_handlers():
-    """Return the handlers installed now, without reading their attributes."""
-    return {signum: signal.getsignal(signum) for signum in signal.valid_signals()}
-
-
-@contextmanager
-def observe_signal_handlers():
-    """Record the exceptions that Python signal handlers raise until exit."""
-    raised = []
-    # Python runs signal handlers only in the main thread, so none can raise in another thread.
-    if threading.current_thread() is not threading.main_thread():
-        yield raised
-        return
-    # Keyed by id, so finding an observer runs no __hash__ or __eq__ that a host handler defines.
-    observers = {}
-    active = True
-
-    with ExitStack() as restore:
-        def observe(signum, target):
-            def observer(signum, frame):
-                try:
-                    return target(signum, frame)
-                except BaseException as error:
-                    if active:
-                        raised.append(error)
-                    raise
-                finally:
-                    if active:
-                        # A handler can install another handler that runs later in the same call.
-                        observe_installed()
-
-            observers[id(observer)] = observer
-            # Registered first, so an install that a handler interrupts is still undone. Later observers
-            # of the same signal are undone first.
-            restore.callback(restore_observed_handler, signum, observer, target)
-            signal.signal(signum, observer)
-
-        def observe_installed():
-            for signum, handler in installed_signal_handlers().items():
-                # Python's SIGINT handler raises KeyboardInterrupt, which forwarding never catches.
-                if callable(handler) and handler is not signal.default_int_handler and id(handler) not in observers:
-                    observe(signum, handler)
-
-        try:
-            observe_installed()
-            yield raised
-        finally:
-            # An observer left behind by an interrupted restore only passes signals on.
-            active = False
-
-
-def restore_observed_handler(signum, observer, target):
-    # A handler can replace itself, as a one-shot handler does. Keep its replacement.
-    if signal.getsignal(signum) is observer:
-        set_signal_handler(signum, target)
-
-
 def exception_chain(error):
     """Yield the error and the exceptions it carries as its cause or context."""
     pending = [error]
     seen = {}
-    while pending and len(seen) < INSPECTION_LIMIT:
+    while pending:
         exception = pending.pop()
         if exception is None or id(exception) in seen:
             continue
@@ -540,20 +481,27 @@ def exception_chain(error):
 
 
 def try_forwarding_call(operation, *args, method=None, failures=(OSError, ValueError)):
-    """Return the call's success and result, propagating an exception from a Python signal handler."""
-    with observe_signal_handlers() as handler_errors:
-        try:
-            if method is not None:
-                operation = getattr(operation, method)
-            return True, operation(*args)
-        except TimeoutError:
-            # A host deadline must reach the host even when no handler raised it.
-            raise
-        except failures as error:
-            # A wrapper can raise its own error from a handler's exception, or while handling it.
-            if any(exception is handled for exception in exception_chain(error) for handled in handler_errors):
-                raise
-            return False, None
+    """Return the call's success and result, propagating direct and wrapped timeouts."""
+    # A write failure can inherit an earlier timeout as its context. Keep the exception and its
+    # traceback so we can distinguish that inherited context from a timeout raised again.
+    earlier_timeouts = {
+        id(exception): (exception, BaseException.__traceback__.__get__(exception))
+        for exception in exception_chain(sys.exc_info()[1])
+        if issubclass(type(exception), TimeoutError)
+    }
+    try:
+        if method is not None:
+            operation = getattr(operation, method)
+        return True, operation(*args)
+    except TimeoutError:
+        raise
+    except failures as error:
+        for exception in exception_chain(error):
+            if issubclass(type(exception), TimeoutError):
+                earlier = earlier_timeouts.get(id(exception))
+                if earlier is None or BaseException.__traceback__.__get__(exception) is not earlier[1]:
+                    raise
+        return False, None
 
 
 def write_render_stdout(text, *, flush=False):

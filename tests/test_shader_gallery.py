@@ -1,9 +1,7 @@
 import contextlib
-import contextvars
 import enum
 import errno
 import fcntl
-import functools
 import html
 import importlib
 import importlib.util
@@ -27,7 +25,6 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
-import warnings
 import weakref
 
 
@@ -61,21 +58,6 @@ class TeeStdout(DelegatingStdout):
     def write(self, text):
         self.mirror.write(text)
         return super().write(text)
-
-
-class SignalingStdout(io.StringIO):
-    """A stdout whose every write raises SIGALRM first, as a host deadline can interrupt it."""
-
-    def write(self, text):
-        signal.raise_signal(signal.SIGALRM)
-        return super().write(text)
-
-
-def delegate_call(callback):
-    def wrapper(*args):
-        return callback(*args)
-
-    return wrapper
 
 
 def stack_names(frame):
@@ -945,6 +927,77 @@ class NativeCommandOutputTests(unittest.TestCase):
         with contextlib.redirect_stdout(stdout):
             GALLERY["run_render_command"]([sys.executable, "-I", "-c", script, *map(str, args)], self.scratch)
 
+    def test_stdout_forwarding_leaves_host_signal_settings_alone(self):
+        def host_handler(signum, frame):
+            pass
+
+        self.addCleanup(signal.signal, signal.SIGUSR1, signal.signal(signal.SIGUSR1, host_handler))
+        signal.siginterrupt(signal.SIGUSR1, False)
+        with io.TextIOWrapper(io.BytesIO(), encoding="utf-8") as stdout, contextlib.ExitStack() as stack:
+            calls = [
+                stack.enter_context(mock.patch.object(signal, name, wraps=getattr(signal, name)))
+                for name in ("getsignal", "signal", "siginterrupt", "pthread_sigmask")
+            ]
+            with contextlib.redirect_stdout(stdout):
+                GALLERY["write_render_stdout"]("Starting\n", flush=True)
+            self.run_command("print('Validated')", stdout=stdout)
+
+            self.assertEqual(stdout.buffer.getvalue(), b"Starting\nValidated\n")
+            for call in calls:
+                call.assert_not_called()
+        self.assertIs(signal.getsignal(signal.SIGUSR1), host_handler)
+
+    def test_nested_stdout_forwarding_preserves_the_host_handler(self):
+        delivered = []
+
+        def host_handler(signum, frame):
+            delivered.append(signum)
+
+        class SignalingStdout(io.StringIO):
+            def write(self, text):
+                signal.raise_signal(signal.SIGUSR1)
+                return super().write(text)
+
+        inner = SignalingStdout()
+
+        def write_to_inner(text):
+            with contextlib.redirect_stdout(inner):
+                GALLERY["write_render_stdout"](text)
+            return len(text)
+
+        self.addCleanup(signal.signal, signal.SIGUSR1, signal.signal(signal.SIGUSR1, host_handler))
+        with contextlib.redirect_stdout(SimpleNamespace(write=write_to_inner)):
+            GALLERY["write_render_stdout"]("Nested status\n")
+
+        self.assertEqual(inner.getvalue(), "Nested status\n")
+        self.assertEqual(delivered, [signal.SIGUSR1])
+        self.assertIs(signal.getsignal(signal.SIGUSR1), host_handler)
+
+    def test_stdout_forwarding_preserves_a_replacement_installed_by_a_handler(self):
+        delivered = []
+
+        def original(signum, frame):
+            delivered.append("original")
+
+        def replacement(signum, frame):
+            delivered.append("replacement")
+
+        def replace(signum, frame):
+            signal.signal(signal.SIGUSR2, replacement)
+
+        def write(text):
+            signal.raise_signal(signal.SIGUSR1)
+            signal.raise_signal(signal.SIGUSR2)
+            return len(text)
+
+        self.addCleanup(signal.signal, signal.SIGUSR1, signal.signal(signal.SIGUSR1, replace))
+        self.addCleanup(signal.signal, signal.SIGUSR2, signal.signal(signal.SIGUSR2, original))
+        with contextlib.redirect_stdout(SimpleNamespace(write=write)):
+            GALLERY["write_render_stdout"]("Status\n")
+
+        self.assertEqual(delivered, ["replacement"])
+        self.assertIs(signal.getsignal(signal.SIGUSR2), replacement)
+
     def test_a_background_process_holding_stdout_does_not_delay_render(self):
         holder_pid = self.scratch / "holder.pid"
         script = (
@@ -1192,7 +1245,8 @@ subprocess.Popen([sys.executable, '-I', '-c', *sys.argv[2:]])
         self.assertEqual(buffer.getvalue(), b"native output")
 
     def test_text_forwarding_checks_the_real_stream_type(self):
-        script = "import sys\nsys.stdout.buffer.write(b'Validated\\n')\n"
+        script = "import sys\nsys.stdout.buffer.write(b'Validated\\xff\\n')\n"
+        expected = "Validated\ufffd\n"
 
         class DisguisedText(io.StringIO):
             @property
@@ -1202,11 +1256,11 @@ subprocess.Popen([sys.executable, '-I', '-c', *sys.argv[2:]])
         # Neither stream can bind TextIOWrapper's own methods, so both receive text through write().
         wrapper = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
         self.run_command(script, stdout=weakref.proxy(wrapper))
-        self.assertEqual(wrapper.buffer.getvalue(), b"Validated\n")
+        self.assertEqual(wrapper.buffer.getvalue(), expected.encode("utf-8"))
 
         disguised = DisguisedText()
         self.run_command(script, stdout=disguised)
-        self.assertEqual(disguised.getvalue(), "Validated\n")
+        self.assertEqual(disguised.getvalue(), expected)
 
     def test_a_failed_read_of_native_output_skips_the_rest(self):
         chunk_size = GALLERY["NATIVE_STDOUT_CHUNK_SIZE"]
@@ -1240,6 +1294,23 @@ subprocess.Popen([sys.executable, '-I', '-c', *sys.argv[2:]])
             self.run_command("print('Validated 68')", stdout=stdout)
         self.assertEqual(stdout.buffer.getvalue(), b"")
         self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_wrapped_timeout_propagates_through_a_long_exception_chain_with_a_cycle(self):
+        context = TimeoutError("host deadline elapsed")
+        for _ in range(64):
+            wrapped = ValueError("stream adapter failed")
+            wrapped.__cause__ = context
+            context = wrapped
+        error = OSError("stream write failed")
+        error.__cause__ = error
+        error.__context__ = context
+
+        def write():
+            raise error
+
+        with self.assertRaises(OSError) as raised:
+            GALLERY["try_forwarding_call"](write)
+        self.assertIs(raised.exception, error)
 
     def test_text_forwarding_decodes_across_chunks_and_at_eof(self):
         chunk_size = GALLERY["NATIVE_STDOUT_CHUNK_SIZE"]
@@ -1983,31 +2054,6 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 self.native.assert_called()
                 self.assert_provenance_rebuilt()
 
-    def test_stdout_wrapper_sharing_handler_code_can_fail_quietly(self):
-        def expire(signum, frame):
-            raise TimeoutError("host deadline elapsed")
-
-        def delegate_and_clear_arguments(callback):
-            def wrapper(*args):
-                try:
-                    return callback(*args)
-                finally:
-                    del args
-
-            return wrapper
-
-        for decorate in (delegate_call, delegate_and_clear_arguments):
-            with self.subTest(decorator=decorate.__name__), contextlib.ExitStack() as cleanup:
-                self.reset_render_outputs()
-                handler = decorate(expire)
-                cleanup.callback(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, handler))
-                closed = io.StringIO()
-                closed.close()
-                stdout = SimpleNamespace(write=decorate(closed.write), flush=closed.flush)
-                self.assertIs(stdout.write.__code__, handler.__code__)
-                self.run_render(stdout=stdout, native_output=b"Validated fixture library\n")
-                self.assert_provenance_rebuilt()
-
     def test_closed_stdout_write_accessor_can_fail_quietly(self):
         class ClosedStdout(io.TextIOWrapper):
             @property
@@ -2016,41 +2062,6 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
 
         with ClosedStdout(io.BytesIO()) as stdout:
             self.run_render(stdout=stdout, native_output=b"Validated fixture library\n")
-        self.assert_provenance_rebuilt()
-
-    def test_stdout_write_deleting_its_arguments_can_fail_quietly(self):
-        # No handler ran during the write, so the error is stdout's own whatever arguments it deleted.
-        class ClosedStdout(io.StringIO):
-            def write(self, text):
-                del text
-                raise BrokenPipeError(errno.EPIPE, "Broken pipe")
-
-        def expire(signum, frame):
-            raise TimeoutError("host deadline elapsed")
-
-        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expire))
-        self.run_render(stdout=ClosedStdout(), native_output=b"Validated fixture library\n")
-        self.assert_provenance_rebuilt()
-
-    def test_healthy_stdout_does_not_inspect_host_handler_attributes(self):
-        class Deadline:
-            @property
-            def __code__(self):
-                raise ValueError("handler metadata is unavailable")
-
-            # Render tells its own observers apart from host handlers by identity alone.
-            def __eq__(self, other):
-                raise ValueError("handler comparison is unavailable")
-
-            def __hash__(self):
-                raise ValueError("handler hash is unavailable")
-
-            def __call__(self, signum, frame):
-                raise TimeoutError("host deadline elapsed")
-
-        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, Deadline()))
-        self.run_render(native_output=b"Validated fixture library\n")
-        self.assertIn("Validated fixture library\n", self.stdout.getvalue())
         self.assert_provenance_rebuilt()
 
     def test_busy_probe_confirms_a_read_only_descriptor_can_lock_before_native_work(self):
@@ -2095,8 +2106,8 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         source, first_line = inspect.getsourcelines(try_forwarding_call)
         stream_write_line = first_line + next(number for number, line in enumerate(source) if "operation(*args)" in line)
         # The handler runs in the frame whose write blocked: render's own, or a Python wrapper's.
-        for exception_type, wrapped in itertools.product((TimeoutError, ValueError), (False, True)):
-            with self.subTest(exception=exception_type.__name__, wrapped=wrapped), contextlib.ExitStack() as cleanup:
+        for wrapped in (False, True):
+            with self.subTest(wrapped=wrapped), contextlib.ExitStack() as cleanup:
                 attempts = []
                 interrupted = []
                 handled = threading.Event()
@@ -2143,13 +2154,13 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                     handled.set()
                     # Let a regressed render finish instead of blocking again on its final status write.
                     pipe_reader.close()
-                    raise exception_type("host deadline elapsed")
+                    raise TimeoutError("host deadline elapsed")
 
                 cleanup.callback(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, deadline))
                 # Stop sending signals before the original handler comes back.
                 cleanup.callback(lambda: deadline_thread.is_alive() and deadline_thread.join())
                 cleanup.enter_context(mock.patch.object(fcntl, "flock", flock))
-                with self.assertRaisesRegex(exception_type, "host deadline elapsed"):
+                with self.assertRaisesRegex(TimeoutError, "host deadline elapsed"):
                     self.run_render(stdout=stdout)
 
                 self.assertEqual(len(interrupted), 1)
@@ -2162,33 +2173,6 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 self.assertEqual(list((self.root / ".cache/gallery").iterdir()), [])
                 probe = self.probe_lock()
                 self.assertEqual(probe.returncode, 0, probe.stderr)
-
-    def test_host_deadline_during_signal_lookup_cancels_publication(self):
-        original = self.gallery_snapshot()
-        getsignal = signal.getsignal
-        interrupted = False
-
-        def expire(signum, frame):
-            raise TimeoutError("host deadline elapsed")
-
-        def interrupt_lookup(signum):
-            nonlocal interrupted
-            if not interrupted:
-                interrupted = True
-                signal.raise_signal(signal.SIGALRM)
-            return getsignal(signum)
-
-        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expire))
-        with mock.patch.object(signal, "getsignal", interrupt_lookup):
-            with self.assertRaisesRegex(TimeoutError, "host deadline elapsed"):
-                self.run_render()
-        self.assertTrue(interrupted)
-        self.native.assert_not_called()
-        self.assertEqual(self.gallery_snapshot(), original)
-        self.assertFalse(self.temporary_outputs())
-        self.assertEqual(list((self.root / ".cache/gallery").iterdir()), [])
-        probe = self.probe_lock()
-        self.assertEqual(probe.returncode, 0, probe.stderr)
 
     def test_host_deadline_in_stdout_generator_cancels_publication(self):
         original = self.gallery_snapshot()
@@ -2226,273 +2210,47 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 probe = self.probe_lock()
                 self.assertEqual(probe.returncode, 0, probe.stderr)
 
-    def test_wrapped_host_deadlines_during_wait_notice_cancel_publication(self):
-        original_flock = fcntl.flock
-        nonblocking = fcntl.LOCK_EX | fcntl.LOCK_NB
+    def test_deadline_installed_during_stdout_write_cancels_before_native_work(self):
         original = self.gallery_snapshot()
-        notice = self.WAIT_NOTICE
-        # Render always propagates TimeoutError. A ValueError propagates only when render finds its handler.
-        exception_type = TimeoutError
-
-        class SignalOnWait(io.StringIO):
-            def write(self, text):
-                if text.startswith(notice):
-                    signal.raise_signal(signal.SIGALRM)
-                return super().write(text)
-
-        def expire(signum, frame, *, reason="host deadline elapsed"):
-            raise exception_type(reason)
-
-        def expire_with_prefix(reason, *args, log=False):
-            expire(*args, reason=reason)
-
-        class Deadline:
-            @staticmethod
-            def __call__(signum, frame):
-                expire(signum, frame)
-
-        # A handler can delete, convert, or replace its arguments before it raises.
-        def expire_without_arguments(signum, frame):
-            del signum, frame
-            raise exception_type("host deadline elapsed")
-
-        def expire_without_varargs(*args):
-            del args
-            raise exception_type("host deadline elapsed")
-
-        def expire_after_resetting_varargs(*args):
-            signum, frame = args
-            args = ()
-            expire(signum, frame)
-
-        def expire_with_enum(signum, frame):
-            signum = signal.Signals(signum)
-            raise exception_type("host deadline elapsed")
-
-        class HostSignal(int):
-            pass
-
-        HostSignals = enum.IntEnum("HostSignals", {"DEADLINE": int(signal.SIGALRM)})
-
-        def expire_with_int_subclass(signum, frame):
-            signum = HostSignal(signum)
-            raise exception_type("host deadline elapsed")
-
-        def expire_with_host_enum(signum, frame):
-            signum = HostSignals(signum)
-            raise exception_type("host deadline elapsed")
-
-        def expire_from_caller(signum, frame):
-            frame = frame.f_back
-            raise exception_type("host deadline elapsed")
-
-        def expire_once(signum, frame):
-            del signum, frame
-            signal.signal(signal.SIGALRM, signal.SIG_IGN)
-            raise exception_type("host deadline elapsed")
-
-        class DeadlineWithoutArguments:
-            def __call__(self, signum, frame):
-                del signum, frame
-                raise exception_type("host deadline elapsed")
-
-        class CachedCallableDeadline:
-            __call__ = functools.lru_cache()(DeadlineWithoutArguments.__call__)
-
-        def expire_with_stored_reason(reason, *args):
-            # From Python 3.14, args starts with the instance that the partial binds to.
-            del args
-            raise exception_type(reason)
-
-        class PartialDeadline:
-            __call__ = functools.partial(expire_with_stored_reason, "host deadline elapsed")
-
-        handlers = [
-            ("decorator", delegate_call(expire)),
-            ("partial", functools.partial(expire_with_prefix, "host deadline elapsed")),
-            ("staticmethod", Deadline()),
-            ("lru_cache", functools.lru_cache()(expire)),
-            ("deleted arguments", expire_without_arguments),
-            ("deleted varargs", expire_without_varargs),
-            ("delegated after resetting varargs", expire_after_resetting_varargs),
-            ("enum", expire_with_enum),
-            ("int subclass", expire_with_int_subclass),
-            ("host enum", expire_with_host_enum),
-            ("caller frame", expire_from_caller),
-            ("one-shot", expire_once),
-            ("callable without arguments", DeadlineWithoutArguments()),
-            ("cached callable without arguments", CachedCallableDeadline()),
-            ("lru_cache without arguments", functools.lru_cache()(expire_without_arguments)),
-            ("partial call", PartialDeadline()),
-        ]
-        if sys.version_info >= (3, 10):
-            # A staticmethod object is callable, and its function runs without a wrapper frame.
-            handlers.append(("staticmethod object", staticmethod(expire_without_arguments)))
-        if hasattr(functools, "Placeholder"):
-            def expire_after_receiver(receiver, reason, *args):
-                del args
-                raise exception_type(reason)
-
-            class PlaceholderDeadline:
-                __call__ = functools.partial(expire_after_receiver, functools.Placeholder, "host deadline elapsed")
-
-            handlers.append(("partial call with placeholder", PlaceholderDeadline()))
-        for exception_type, (label, handler) in itertools.product((TimeoutError, ValueError), handlers):
-            with self.subTest(exception=exception_type.__name__, handler=label), contextlib.ExitStack() as cleanup:
-                attempts = []
-
-                def flock(descriptor, operation):
-                    attempts.append(operation)
-                    if attempts == [nonblocking, fcntl.LOCK_UN, nonblocking]:
-                        raise BlockingIOError(errno.EWOULDBLOCK, "Resource temporarily unavailable")
-                    return original_flock(descriptor, operation)
-
-                # Python 3.13 warns that a partial class attribute will bind as a method.
-                cleanup.enter_context(warnings.catch_warnings())
-                warnings.simplefilter("ignore", FutureWarning)
-                cleanup.callback(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, handler))
-                cleanup.enter_context(mock.patch.object(fcntl, "flock", flock))
-                with self.assertRaisesRegex(exception_type, "host deadline elapsed"):
-                    self.run_render(stdout=SignalOnWait())
-
-                self.assertEqual(attempts, [nonblocking, fcntl.LOCK_UN, nonblocking])
-                self.native.assert_called()
-                self.assertEqual(self.gallery_snapshot(), original)
-                self.assertFalse(self.temporary_outputs())
-
-    def test_a_host_deadline_from_any_callable_handler_cancels_publication(self):
-        original = self.gallery_snapshot()
-
-        def expire(*args):
-            raise ValueError("host deadline elapsed")
-
-        class Deadline:
-            # Calling a class runs no Python function that render could match to the handler.
-            def __init__(self, signum, frame):
-                raise ValueError("host deadline elapsed")
-
-        class PartialDeadline:
-            __call__ = functools.partial(expire, "reason")
-
-        handlers = {
-            "context run": functools.partial(contextvars.copy_context().run, expire),
-            "class": Deadline,
-            "partial __call__": PartialDeadline(),
-        }
-        for label, handler in handlers.items():
-            with self.subTest(handler=label), contextlib.ExitStack() as cleanup:
-                cleanup.callback(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, handler))
-                with self.assertRaisesRegex(ValueError, "host deadline elapsed"):
-                    self.run_render(stdout=SignalingStdout())
-                self.assertIs(signal.getsignal(signal.SIGALRM), handler)
-                self.assert_cancelled_before_native(original)
-
-    def test_a_handler_passing_its_own_frame_to_a_helper_cancels_publication(self):
-        original = self.gallery_snapshot()
-
-        def report(signum, frame):
-            raise ValueError("host deadline elapsed")
+        writes = []
 
         def expire(signum, frame):
-            number, signum, frame = signum, None, None
-            report(number, sys._getframe())
+            raise TimeoutError("host deadline elapsed")
 
-        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expire))
-        with self.assertRaisesRegex(ValueError, "host deadline elapsed"):
-            self.run_render(stdout=SignalingStdout())
+        class ArmingStdout(io.StringIO):
+            def write(self, text):
+                writes.append(text)
+                signal.signal(signal.SIGALRM, expire)
+                signal.raise_signal(signal.SIGALRM)
+                return super().write(text)
+
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, signal.SIG_IGN))
+        with self.assertRaisesRegex(TimeoutError, "host deadline elapsed"):
+            self.run_render(stdout=ArmingStdout())
+
+        self.assertEqual(len(writes), 1)
+        self.assertTrue(writes[0].startswith("Using Holodeck shader tool:"))
+        self.assertIs(signal.getsignal(signal.SIGALRM), expire)
         self.assert_cancelled_before_native(original)
 
-    def test_a_handler_interrupting_the_forwarding_call_itself_propagates(self):
-        def dispatch(callback, *args):
-            try:
-                return callback(*args)
-            finally:
-                del args
-
-        def expire(*args):
-            del args
-            raise ValueError("host deadline elapsed")
-
-        handler = functools.partial(dispatch, expire)
-        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, handler))
-        # A C operation has no frame, so the handler interrupts render's own forwarding frame.
-        with self.assertRaisesRegex(ValueError, "host deadline elapsed"):
-            GALLERY["try_forwarding_call"](signal.raise_signal, signal.SIGALRM)
-        self.assertIs(signal.getsignal(signal.SIGALRM), handler)
-
-    def test_a_recursive_stdout_dispatcher_shared_with_a_handler_can_fail_quietly(self):
-        def dispatch(destination, *args):
-            try:
-                if len(args) == 1 and len(args[0]) > 1:
-                    # Write one character at a time through the same dispatcher.
-                    for piece in args[0]:
-                        dispatch(destination, piece)
-                    return len(args[0])
-                return destination(*args)
-            finally:
-                del args
-
-        def expire(*args):
-            del args
-            raise ValueError("host deadline elapsed")
-
-        closed = io.StringIO()
-        closed.close()
-        handler = functools.partial(dispatch, expire)
-        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, handler))
-        stdout = SimpleNamespace(write=functools.partial(dispatch, closed.write), flush=closed.flush)
-        self.run_render(stdout=stdout, native_output=b"Validated fixture library\n")
-        self.assertIs(signal.getsignal(signal.SIGALRM), handler)
-        self.native.assert_called()
-        self.assert_provenance_rebuilt()
-
-    def test_a_stdout_raising_a_handled_deadline_again_can_fail_quietly(self):
-        def expire(signum, frame):
-            raise ValueError("host deadline elapsed")
-
-        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expire))
-        try:
-            signal.raise_signal(signal.SIGALRM)
-        except ValueError as error:
-            remembered = error
-
-        class ReplayingStdout(io.StringIO):
+    def test_forwarding_treats_other_handler_io_errors_as_best_effort(self):
+        class SignalingStdout(io.StringIO):
             def write(self, text):
-                # The host has finished handling this deadline. Only the sink raises it now.
-                raise remembered
-
-        self.run_render(stdout=ReplayingStdout(), native_output=b"Validated fixture library\n")
-        self.native.assert_called()
-        self.assert_provenance_rebuilt()
-
-    def test_a_handler_replaced_during_a_write_is_kept_and_observed(self):
-        original = self.gallery_snapshot()
-
-        def expire_once(signum, frame):
-            # A one-shot handler removes itself before it raises.
-            signal.signal(signal.SIGALRM, signal.SIG_IGN)
-            raise ValueError("host deadline elapsed")
-
-        def expire(signum, frame):
-            raise ValueError("host deadline elapsed")
-
-        def arm(signum, frame):
-            # The next signal reaches a handler that this one installs.
-            signal.signal(signal.SIGALRM, expire)
-
-        class SignalTwice(io.StringIO):
-            def write(self, text):
-                signal.raise_signal(signal.SIGALRM)
                 signal.raise_signal(signal.SIGALRM)
                 return super().write(text)
 
-        for handler, replacement in ((expire_once, signal.SIG_IGN), (arm, expire)):
-            with self.subTest(handler=handler.__name__), contextlib.ExitStack() as cleanup:
+        for error_type in (OSError, ValueError):
+            with self.subTest(error_type=error_type.__name__), contextlib.ExitStack() as cleanup:
+                self.reset_render_outputs()
+
+                def handler(signum, frame):
+                    raise error_type("output interrupted")
+
                 cleanup.callback(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, handler))
-                with self.assertRaisesRegex(ValueError, "host deadline elapsed"):
-                    self.run_render(stdout=SignalTwice())
-                self.assertEqual(signal.getsignal(signal.SIGALRM), replacement)
-                self.assert_cancelled_before_native(original)
+                self.run_render(stdout=SignalingStdout(), native_output=b"Validated fixture library\n")
+
+                self.native.assert_called()
+                self.assert_provenance_rebuilt()
 
     def test_stdout_wrapper_converting_a_host_deadline_cancels_publication(self):
         original_flock = fcntl.flock
@@ -2554,53 +2312,30 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
 
     def test_a_host_deadline_raised_again_during_render_cancels_publication(self):
         original = self.gallery_snapshot()
+        # A host can raise one preallocated exception for every deadline.
+        deadline = TimeoutError("host deadline elapsed")
 
         class SignalOnWrite(io.StringIO):
             def write(self, text):
                 signal.raise_signal(signal.SIGALRM)
                 return super().write(text)
 
-        for exception_type in (TimeoutError, ValueError):
-            with self.subTest(exception=exception_type.__name__), contextlib.ExitStack() as cleanup:
-                # A host can raise one preallocated exception for every deadline.
-                deadline = exception_type("host deadline elapsed")
-
-                def expire(signum, frame, deadline=deadline):
-                    raise deadline
-
-                cleanup.callback(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expire))
-                try:
-                    signal.raise_signal(signal.SIGALRM)
-                except exception_type:
-                    # Render runs while the host handles the first deadline, and the same exception arrives again.
-                    with self.assertRaises(exception_type) as raised:
-                        self.run_render(stdout=SignalOnWrite())
-                self.assertIs(raised.exception, deadline)
-                self.native.assert_not_called()
-                self.assertEqual(self.gallery_snapshot(), original)
-                self.assertFalse(self.temporary_outputs())
-
-    def test_a_stdout_failure_can_raise_the_hosts_earlier_deadline_quietly(self):
-        deadline = ValueError("earlier deadline")
-
         def expire(signum, frame):
             raise deadline
-
-        class CachedFailure(io.StringIO):
-            def write(self, text):
-                raise deadline
 
         self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expire))
         try:
             signal.raise_signal(signal.SIGALRM)
-        except ValueError:
-            self.run_render(stdout=CachedFailure())
-        self.assert_provenance_rebuilt()
-        self.assertFalse(self.temporary_outputs())
+        except TimeoutError:
+            # Render runs while the host handles the first deadline, and the same exception arrives again.
+            with self.assertRaises(TimeoutError) as raised:
+                self.run_render(stdout=SignalOnWrite())
+        self.assertIs(raised.exception, deadline)
+        self.assert_cancelled_before_native(original)
 
     def test_a_host_deadline_raised_again_through_the_same_exception_chain_cancels_publication(self):
         original = self.gallery_snapshot()
-        deadline = ValueError("host deadline elapsed")
+        deadline = TimeoutError("host deadline elapsed")
         write_error = OSError("stream write failed")
 
         def expire(signum, frame):
@@ -2610,173 +2345,22 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
             def write(self, text):
                 try:
                     signal.raise_signal(signal.SIGALRM)
-                except ValueError as error:
+                except TimeoutError as error:
                     raise write_error from error
 
         self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expire))
         try:
             try:
                 signal.raise_signal(signal.SIGALRM)
-            except ValueError as error:
+            except TimeoutError as error:
                 raise write_error from error
         except OSError:
             with self.assertRaises(OSError) as raised:
                 self.run_render(stdout=ConvertingStdout())
         self.assertIs(raised.exception, write_error)
-        self.native.assert_not_called()
-        self.assertEqual(self.gallery_snapshot(), original)
-        self.assertFalse(self.temporary_outputs())
-
-    @unittest.skipIf(sys.version_info < (3, 10), "requires callable staticmethod objects")
-    def test_nested_handler_sharing_the_stdout_function_cancels_publication(self):
-        original = self.gallery_snapshot()
-        stream = io.StringIO()
-
-        def dispatch(*args):
-            try:
-                if len(args) == 2:
-                    raise ValueError("host deadline elapsed")
-                signal.raise_signal(signal.SIGALRM)
-                return stream.write(*args)
-            finally:
-                del args
-
-        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, dispatch))
-        stdout = SimpleNamespace(write=staticmethod(dispatch), flush=stream.flush)
-        with self.assertRaisesRegex(ValueError, "host deadline elapsed"):
-            self.run_render(stdout=stdout)
-        self.native.assert_not_called()
-        self.assertEqual(self.gallery_snapshot(), original)
-        self.assertFalse(self.temporary_outputs())
-
-    def test_a_handler_sharing_a_keyword_stdout_dispatcher_cancels_publication(self):
-        original = self.gallery_snapshot()
-        stream = io.StringIO()
-
-        def dispatch(*args, **options):
-            try:
-                return options["callback"](*args)
-            finally:
-                del args
-
-        def expire(*args):
-            del args
-            raise ValueError("host deadline elapsed")
-
-        def emit(text):
-            signal.raise_signal(signal.SIGALRM)
-            return stream.write(text)
-
-        handler = functools.partial(dispatch, callback=expire)
-        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, handler))
-        stdout = SimpleNamespace(write=functools.partial(dispatch, callback=emit), flush=stream.flush)
-        with self.assertRaisesRegex(ValueError, "host deadline elapsed"):
-            self.run_render(stdout=stdout)
-        self.native.assert_not_called()
-        self.assertEqual(self.gallery_snapshot(), original)
-        self.assertFalse(self.temporary_outputs())
-
-    def test_a_handler_sharing_a_stdout_dispatcher_cancels_publication(self):
-        original = self.gallery_snapshot()
-
-        def dispatch(callback, *args):
-            try:
-                return callback(*args)
-            finally:
-                del args
-
-        def expire(*args):
-            del args
-            raise exception_type("host deadline elapsed")
-
-        stream = io.StringIO()
-
-        def emit(text):
-            signal.raise_signal(signal.SIGALRM)
-            return stream.write(text)
-
-        # The handler's dispatch frame runs the same code as the stdout write, with a different callback.
-        stdout = SimpleNamespace(write=functools.partial(dispatch, emit), flush=stream.flush)
-        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, functools.partial(dispatch, expire)))
-        for exception_type in (TimeoutError, ValueError):
-            with self.subTest(exception=exception_type.__name__):
-                with self.assertRaisesRegex(exception_type, "host deadline elapsed"):
-                    self.run_render(stdout=stdout)
-                self.native.assert_not_called()
-                self.assertEqual(self.gallery_snapshot(), original)
-                self.assertFalse(self.temporary_outputs())
-
-    def test_a_stdout_dispatcher_shared_with_a_handler_can_fail_quietly(self):
-        def dispatch(destination, *args):
-            try:
-                if isinstance(destination, io.StringIO):
-                    destination = destination.write
-                return destination(*args)
-            finally:
-                del args
-
-        def expire(*args):
-            del args
-            raise TimeoutError("host deadline elapsed")
-
-        closed = io.StringIO()
-        closed.close()
-        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, functools.partial(dispatch, expire)))
-        for destination in (closed.write, closed):
-            with self.subTest(reassigned=destination is closed):
-                self.reset_render_outputs()
-                stdout = SimpleNamespace(write=functools.partial(dispatch, destination), flush=closed.flush)
-                self.run_render(stdout=stdout, native_output=b"Validated fixture library\n")
-                self.native.assert_called()
-                self.assert_provenance_rebuilt()
-
-    def test_a_logger_level_and_caller_frame_are_not_signal_evidence(self):
-        class Level(enum.IntEnum):
-            CLOSED = signal.SIGALRM
-
-        def emit(level, frame):
-            raise BrokenPipeError("closed log sink")
-
-        class LogStdout(io.StringIO):
-            def write(self, text, frame=None):
-                return emit(Level.CLOSED, sys._getframe().f_back)
-
-        def expire(signum, frame):
-            raise ValueError("host deadline elapsed")
-
-        stdout = LogStdout()
-        for handler in (signal.SIG_IGN, expire, stdout.write):
-            with self.subTest(handler=handler), contextlib.ExitStack() as cleanup:
-                self.reset_render_outputs()
-                cleanup.callback(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, handler))
-                self.run_render(stdout=stdout)
-                self.native.assert_called()
-                self.assert_provenance_rebuilt()
-
-    def test_stdout_error_handling_does_not_hash_signal_handler_keywords(self):
-        class Keyword(str):
-            def __hash__(self):
-                if hashing_is_unexpected:
-                    raise AssertionError("handler metadata was hashed")
-                return str.__hash__(self)
-
-        def expire(signum, frame, *, message):
-            raise ValueError(message)
-
-        class BrokenStdout(io.StringIO):
-            def write(self, text):
-                del text
-                raise BrokenPipeError("closed stdout")
-
-        hashing_is_unexpected = False
-        handler = functools.partial(expire, **{Keyword("message"): "host deadline elapsed"})
-        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, handler))
-        hashing_is_unexpected = True
-        self.run_render(stdout=BrokenStdout())
-        self.assert_provenance_rebuilt()
+        self.assert_cancelled_before_native(original)
 
     def test_a_stdout_timeout_cancels_render(self):
-        # Render cannot tell a stdout timeout from a host deadline that it does not trace to a handler.
         original = self.gallery_snapshot()
 
         class TimingOutStdout(io.StringIO):
@@ -2785,9 +2369,18 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
 
         with self.assertRaisesRegex(TimeoutError, "stdout write timed out"):
             self.run_render(stdout=TimingOutStdout())
-        self.native.assert_not_called()
-        self.assertEqual(self.gallery_snapshot(), original)
-        self.assertFalse(self.temporary_outputs())
+        self.assert_cancelled_before_native(original)
+
+    def test_a_timeout_during_stdout_flush_cancels_before_native_work(self):
+        original = self.gallery_snapshot()
+
+        class TimingOutStdout(io.StringIO):
+            def flush(self):
+                raise TimeoutError("stdout flush timed out")
+
+        with self.assertRaisesRegex(TimeoutError, "stdout flush timed out"):
+            self.run_render(stdout=TimingOutStdout())
+        self.assert_cancelled_before_native(original)
 
     def test_host_deadline_on_final_status_propagates_after_publication(self):
         class SignalOnFinalStatus(io.StringIO):
@@ -3143,15 +2736,13 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         "shader gallery warning: gallery/previews/aurora.webp: rename reported an error after it took effect: "
     )
 
-    def recovered_preview_rename(self, *, stop=None, on_rename=None):
+    def recovered_preview_rename(self, *, stop=None):
         """Make the aurora rename report an error after it takes effect, so publication warns and succeeds."""
         original_replace = os.replace
 
         def replace(source, destination, **kwargs):
             original_replace(source, destination, **kwargs)
             if destination == self.preview.name:
-                if on_rename is not None:
-                    on_rename()
                 if stop is not None:
                     signal.raise_signal(stop)
                 raise FileNotFoundError(errno.ENOENT, "No such file or directory", source)
@@ -3336,11 +2927,8 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         # Cleanups run in reverse, so this runs before setUp checks that the stop handlers are unchanged.
         self.addCleanup(original_signal, signal.SIGTERM, original_signal(signal.SIGTERM, handle_term))
         self.addCleanup(original_signal, signal.SIGINT, original_signal(signal.SIGINT, handle_int))
-        # Stdout writes before publication also put handle_term back after observing it.
-        publishing = []
-
         def set_handler(signum, disposition):
-            if publishing and (signum, disposition) == (signal.SIGTERM, handle_term):
+            if (signum, disposition) == (signal.SIGTERM, handle_term):
                 raise RuntimeError("restore refused")
             return original_signal(signum, disposition)
 
@@ -3351,9 +2939,7 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
 
         with contextlib.ExitStack() as stack:
             stack.enter_context(mock.patch.object(signal, "signal", set_handler))
-            stack.enter_context(
-                self.recovered_preview_rename(stop=signal.SIGINT, on_rename=lambda: publishing.append(True)),
-            )
+            stack.enter_context(self.recovered_preview_rename(stop=signal.SIGINT))
             stack.enter_context(mock.patch.dict(self.render.__globals__, {
                 "report_publication_warnings": hold_term_before_replay,
             }))
@@ -3453,16 +3039,13 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         self.addCleanup(original_signal, signal.SIGTERM, original_signal(signal.SIGTERM, handle_term))
         self.addCleanup(original_signal, signal.SIGHUP, original_signal(signal.SIGHUP, handle_hup))
         self.addCleanup(original_signal, signal.SIGINT, original_signal(signal.SIGINT, signal.default_int_handler))
-        # Stdout writes before publication also put handle_term back after observing it.
-        publishing = []
-
         def set_handler(signum, disposition):
             refused = ((signal.SIGTERM, handle_term), (signal.SIGINT, signal.default_int_handler))
-            if publishing and (signum, disposition) in refused:
+            if (signum, disposition) in refused:
                 raise RuntimeError("restore refused")
             return original_signal(signum, disposition)
 
-        rename = self.recovered_preview_rename(stop=signal.SIGHUP, on_rename=lambda: publishing.append(True))
+        rename = self.recovered_preview_rename(stop=signal.SIGHUP)
         with mock.patch.object(signal, "signal", set_handler), rename:
             with self.assertRaises(KeyboardInterrupt):
                 self.run_render()

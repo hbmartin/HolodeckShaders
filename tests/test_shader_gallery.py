@@ -27,6 +27,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 import warnings
+import weakref
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1142,13 +1143,18 @@ subprocess.Popen([sys.executable, '-I', '-c', *sys.argv[2:]])
                 return result
 
         with os.fdopen(writer, "wb", buffering=0) as raw:
-            while raw.write(b"x" * 65536) is not None:
-                pass
-            with io.TextIOWrapper(RawAdapter()) as stdout:
-                chunk_size = GALLERY["NATIVE_STDOUT_CHUNK_SIZE"]
-                script = "import os, sys\nos.write(1, b'A' * int(sys.argv[1]) + b'B')"
-                self.run_command(script, chunk_size, stdout=stdout)
-        self.assertEqual(attempts, [(b"A", None)])
+            for proxied in (False, True):
+                with self.subTest(proxied=proxied):
+                    attempts.clear()
+                    while raw.write(b"x" * 65536) is not None:
+                        pass
+                    adapter = RawAdapter()
+                    buffer = weakref.proxy(adapter) if proxied else adapter
+                    with io.TextIOWrapper(buffer) as stdout:
+                        chunk_size = GALLERY["NATIVE_STDOUT_CHUNK_SIZE"]
+                        script = "import os, sys\nos.write(1, b'A' * int(sys.argv[1]) + b'B')"
+                        self.run_command(script, chunk_size, stdout=stdout)
+                    self.assertEqual(attempts, [(b"A", None)])
 
     def test_binary_forwarding_reads_only_real_types(self):
         class MockCount(io.BytesIO):
@@ -2201,6 +2207,11 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
             del args
             raise exception_type("host deadline elapsed")
 
+        def expire_after_resetting_varargs(*args):
+            signum, frame = args
+            args = ()
+            expire(signum, frame)
+
         def expire_with_enum(signum, frame):
             signum = signal.Signals(signum)
             raise exception_type("host deadline elapsed")
@@ -2250,6 +2261,7 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
             ("lru_cache", functools.lru_cache()(expire)),
             ("deleted arguments", expire_without_arguments),
             ("deleted varargs", expire_without_varargs),
+            ("delegated after resetting varargs", expire_after_resetting_varargs),
             ("enum", expire_with_enum),
             ("int subclass", expire_with_int_subclass),
             ("host enum", expire_with_host_enum),
@@ -2263,6 +2275,15 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         if sys.version_info >= (3, 10):
             # A staticmethod object is callable, and its function runs without a wrapper frame.
             handlers.append(("staticmethod object", staticmethod(expire_without_arguments)))
+        if hasattr(functools, "Placeholder"):
+            def expire_after_receiver(receiver, reason, *args):
+                del args
+                raise exception_type(reason)
+
+            class PlaceholderDeadline:
+                __call__ = functools.partial(expire_after_receiver, functools.Placeholder, "host deadline elapsed")
+
+            handlers.append(("partial call with placeholder", PlaceholderDeadline()))
         for exception_type, (label, handler) in itertools.product((TimeoutError, ValueError), handlers):
             with self.subTest(exception=exception_type.__name__, handler=label), contextlib.ExitStack() as cleanup:
                 attempts = []
@@ -2294,13 +2315,11 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
             __call__ = functools.partial(expire, "reason")
 
         handler = PartialDeadline()
-        expected = [(0, "reason", True)]
-        if sys.version_info >= (3, 14):
-            # A partial binds as a method, after its stored arguments.
-            expected.append((1, handler, False))
+        # A partial binds as a method from 3.14, after its stored arguments.
+        expected = ((1, handler),) if sys.version_info >= (3, 14) else ()
         [(function, bindings)] = GALLERY["callable_functions"]([handler])
         self.assertIs(function, expire)
-        self.assertCountEqual(bindings, expected)
+        self.assertEqual(bindings, expected)
 
         if hasattr(functools, "Placeholder"):
             class PlaceholderDeadline:
@@ -2310,7 +2329,7 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
             [(function, bindings)] = GALLERY["callable_functions"]([handler])
             self.assertIs(function, expire)
             # The instance fills the placeholder.
-            self.assertCountEqual(bindings, [(0, handler, False), (1, "reason", True)])
+            self.assertEqual(bindings, ((0, handler),))
 
     def test_stdout_wrapper_converting_a_host_deadline_cancels_publication(self):
         original_flock = fcntl.flock
@@ -2398,6 +2417,102 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 self.assertEqual(self.gallery_snapshot(), original)
                 self.assertFalse(self.temporary_outputs())
 
+    def test_a_stdout_failure_can_raise_the_hosts_earlier_deadline_quietly(self):
+        deadline = ValueError("earlier deadline")
+
+        def expire(signum, frame):
+            raise deadline
+
+        class CachedFailure(io.StringIO):
+            def write(self, text):
+                raise deadline
+
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expire))
+        try:
+            signal.raise_signal(signal.SIGALRM)
+        except ValueError:
+            self.run_render(stdout=CachedFailure())
+        self.assert_provenance_rebuilt()
+        self.assertFalse(self.temporary_outputs())
+
+    def test_a_host_deadline_raised_again_through_the_same_exception_chain_cancels_publication(self):
+        original = self.gallery_snapshot()
+        deadline = ValueError("host deadline elapsed")
+        write_error = OSError("stream write failed")
+
+        def expire(signum, frame):
+            raise deadline
+
+        class ConvertingStdout(io.StringIO):
+            def write(self, text):
+                try:
+                    signal.raise_signal(signal.SIGALRM)
+                except ValueError as error:
+                    raise write_error from error
+
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expire))
+        try:
+            try:
+                signal.raise_signal(signal.SIGALRM)
+            except ValueError as error:
+                raise write_error from error
+        except OSError:
+            with self.assertRaises(OSError) as raised:
+                self.run_render(stdout=ConvertingStdout())
+        self.assertIs(raised.exception, write_error)
+        self.native.assert_not_called()
+        self.assertEqual(self.gallery_snapshot(), original)
+        self.assertFalse(self.temporary_outputs())
+
+    @unittest.skipIf(sys.version_info < (3, 10), "requires callable staticmethod objects")
+    def test_nested_handler_sharing_the_stdout_function_cancels_publication(self):
+        original = self.gallery_snapshot()
+        stream = io.StringIO()
+
+        def dispatch(*args):
+            try:
+                if len(args) == 2:
+                    raise ValueError("host deadline elapsed")
+                signal.raise_signal(signal.SIGALRM)
+                return stream.write(*args)
+            finally:
+                del args
+
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, dispatch))
+        stdout = SimpleNamespace(write=staticmethod(dispatch), flush=stream.flush)
+        with self.assertRaisesRegex(ValueError, "host deadline elapsed"):
+            self.run_render(stdout=stdout)
+        self.native.assert_not_called()
+        self.assertEqual(self.gallery_snapshot(), original)
+        self.assertFalse(self.temporary_outputs())
+
+    def test_a_handler_sharing_a_keyword_stdout_dispatcher_cancels_publication(self):
+        original = self.gallery_snapshot()
+        stream = io.StringIO()
+
+        def dispatch(*args, **options):
+            try:
+                return options["callback"](*args)
+            finally:
+                del args
+
+        def expire(*args):
+            del args
+            raise ValueError("host deadline elapsed")
+
+        def emit(text):
+            signal.raise_signal(signal.SIGALRM)
+            return stream.write(text)
+
+        handler = functools.partial(dispatch, callback=expire)
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, handler))
+        stdout = SimpleNamespace(write=functools.partial(dispatch, callback=emit), flush=stream.flush)
+        with self.assertRaisesRegex(ValueError, "host deadline elapsed"):
+            self.run_render(stdout=stdout)
+        self.native.assert_not_called()
+        self.assertEqual(self.gallery_snapshot(), original)
+        self.assertFalse(self.temporary_outputs())
+
     def test_a_handler_sharing_a_stdout_dispatcher_cancels_publication(self):
         original = self.gallery_snapshot()
 
@@ -2429,9 +2544,11 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 self.assertFalse(self.temporary_outputs())
 
     def test_a_stdout_dispatcher_shared_with_a_handler_can_fail_quietly(self):
-        def dispatch(callback, *args):
+        def dispatch(destination, *args):
             try:
-                return callback(*args)
+                if isinstance(destination, io.StringIO):
+                    destination = destination.write
+                return destination(*args)
             finally:
                 del args
 
@@ -2442,8 +2559,55 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         closed = io.StringIO()
         closed.close()
         self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, functools.partial(dispatch, expire)))
-        stdout = SimpleNamespace(write=functools.partial(dispatch, closed.write), flush=closed.flush)
-        self.run_render(stdout=stdout, native_output=b"Validated fixture library\n")
+        for destination in (closed.write, closed):
+            with self.subTest(reassigned=destination is closed):
+                stdout = SimpleNamespace(write=functools.partial(dispatch, destination), flush=closed.flush)
+                self.run_render(stdout=stdout, native_output=b"Validated fixture library\n")
+                self.native.assert_called()
+                self.assert_provenance_rebuilt()
+
+    def test_a_logger_level_and_caller_frame_are_not_signal_evidence(self):
+        class Level(enum.IntEnum):
+            CLOSED = signal.SIGALRM
+
+        def emit(level, frame):
+            raise BrokenPipeError("closed log sink")
+
+        class LogStdout(io.StringIO):
+            def write(self, text, frame=None):
+                return emit(Level.CLOSED, sys._getframe().f_back)
+
+        def expire(signum, frame):
+            raise ValueError("host deadline elapsed")
+
+        stdout = LogStdout()
+        for handler in (signal.SIG_IGN, expire, stdout.write):
+            with self.subTest(handler=handler), contextlib.ExitStack() as cleanup:
+                cleanup.callback(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, handler))
+                self.run_render(stdout=stdout)
+                self.native.assert_called()
+                self.assert_provenance_rebuilt()
+
+    def test_stdout_error_handling_does_not_hash_signal_handler_keywords(self):
+        class Keyword(str):
+            def __hash__(self):
+                if hashing_is_unexpected:
+                    raise AssertionError("handler metadata was hashed")
+                return str.__hash__(self)
+
+        def expire(signum, frame, *, message):
+            raise ValueError(message)
+
+        class BrokenStdout(io.StringIO):
+            def write(self, text):
+                del text
+                raise BrokenPipeError("closed stdout")
+
+        hashing_is_unexpected = False
+        handler = functools.partial(expire, **{Keyword("message"): "host deadline elapsed"})
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, handler))
+        hashing_is_unexpected = True
+        self.run_render(stdout=BrokenStdout())
         self.assert_provenance_rebuilt()
 
     def test_a_stdout_timeout_cancels_render(self):

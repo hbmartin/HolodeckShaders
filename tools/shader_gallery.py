@@ -6,10 +6,8 @@ import codecs
 from contextlib import contextmanager, ExitStack, nullcontext, suppress
 import errno
 import fcntl
-import functools
 import hashlib
 import html
-import inspect
 import io
 import json
 import os
@@ -55,12 +53,7 @@ RENDER_LOCK_RESTORE_INSTRUCTIONS = (
 TERMINATION_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DUPLICATE_TIMESTAMP = object()
-# An argument that a signal handler deleted before it raised.
-UNBOUND = object()
-# A partial argument that the next call fills, from Python 3.14.
-PARTIAL_PLACEHOLDER = getattr(functools, "Placeholder", object())
-PARTIAL_GET = inspect.getattr_static(functools.partial, "__get__", None)
-# The most exception links and handler wrappers render follows when it looks for a handler exception.
+# The most exception links render follows when it looks for a handler exception.
 INSPECTION_LIMIT = 64
 SHADER_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 KEY_REPR = reprlib.Repr()
@@ -481,111 +474,56 @@ def installed_signal_handlers():
     return {signum: signal.getsignal(signum) for signum in signal.valid_signals()}
 
 
-def static_attribute(value, name):
-    """Read an attribute without running Python code that the value or its type defines."""
-    attribute = inspect.getattr_static(value, name, None)
-    if type(attribute) not in (types.MemberDescriptorType, types.GetSetDescriptorType):
-        return attribute
-    # A slot or C getter holds the value, as for staticmethod.__wrapped__ or a C wrapper's __wrapped__.
-    try:
-        return attribute.__get__(value, type(value))
-    except Exception as error:
-        # An empty slot raises AttributeError. A Python handler interrupting this read leaves another frame.
-        if error.__traceback__.tb_next is not None:
-            raise
-        return None
+@contextmanager
+def observe_signal_handlers():
+    """Record the exceptions that Python signal handlers raise until exit."""
+    raised = []
+    # Python runs signal handlers only in the main thread, so none can raise in another thread.
+    if threading.current_thread() is not threading.main_thread():
+        yield raised
+        return
+    # Keyed by id, so finding an observer runs no __hash__ or __eq__ that a host handler defines.
+    observers = {}
+    active = True
 
+    with ExitStack() as restore:
+        def observe(signum, target):
+            def observer(signum, frame):
+                try:
+                    return target(signum, frame)
+                except BaseException as error:
+                    if active:
+                        raised.append(error)
+                    raise
+                finally:
+                    if active:
+                        # A handler can install another handler that runs later in the same call.
+                        observe_installed()
 
-def binds_as_method(call):
-    """Whether a __call__ found on a class receives the instance before the call's arguments."""
-    get = inspect.getattr_static(type(call), "__get__", None)
-    if get is None:
-        return False
-    # functools.partial binds as a method from Python 3.14. Its earlier __get__ returns the partial itself.
-    return get is not PARTIAL_GET or sys.version_info >= (3, 14)
+            observers[id(observer)] = observer
+            # Registered first, so an install that a handler interrupts is still undone. Later observers
+            # of the same signal are undone first.
+            restore.callback(restore_observed_handler, signum, observer, target)
+            signal.signal(signum, observer)
 
+        def observe_installed():
+            for signum, handler in installed_signal_handlers().items():
+                # Python's SIGINT handler raises KeyboardInterrupt, which forwarding never catches.
+                if callable(handler) and handler is not signal.default_int_handler and id(handler) not in observers:
+                    observe(signum, handler)
 
-def receiver_bindings(receiver, bindings):
-    """Return the receiver positions when the call prepends another receiver."""
-    return ((0, receiver), *((position + 1, value) for position, value in bindings))
-
-
-def partial_bindings(callback, bindings):
-    """Map receiver positions through a partial's stored positional arguments."""
-    if not bindings:
-        return bindings
-    arguments = functools.partial.args.__get__(callback)
-    holes = [position for position, value in enumerate(arguments) if value is PARTIAL_PLACEHOLDER]
-
-    def position_in_function(position):
-        # The call's first arguments fill any placeholders, and the rest follow the stored arguments.
-        return holes[position] if position < len(holes) else len(arguments) + position - len(holes)
-
-    return tuple((position_in_function(position), value) for position, value in bindings)
-
-
-def callable_functions(callables):
-    """Yield the Python functions a callable can run, with (position, receiver) bindings."""
-    pending = [(callback, ()) for callback in callables if callable(callback)]
-    seen = {}
-    while pending and len(seen) < INSPECTION_LIMIT:
-        callback, bindings = pending.pop()
-        key = (id(callback), tuple((position, id(value)) for position, value in bindings))
-        if key in seen:
-            continue
-        # Keep the objects alive so their ids are not reused while the walk continues.
-        seen[key] = (callback, bindings)
-        callback_type = type(callback)
-        if issubclass(callback_type, functools.partial):
-            pending.append((functools.partial.func.__get__(callback), partial_bindings(callback, bindings)))
-            continue
-        if callback_type is types.MethodType:
-            pending.append((callback.__func__, receiver_bindings(callback.__self__, bindings)))
-            continue
-        if callback_type is types.FunctionType:
-            yield callback, bindings
-        else:
-            call = inspect.getattr_static(callback_type, "__call__", None)
-            if type(call) is staticmethod:
-                pending.append((call.__func__, bindings))
-            elif type(call) is classmethod:
-                pending.append((call.__func__, receiver_bindings(callback_type, bindings)))
-            elif callable(call) and type(call) not in (types.MethodDescriptorType, types.WrapperDescriptorType):
-                # A Python __call__ can itself be a descriptor, such as an lru_cache wrapper or a partial.
-                if binds_as_method(call):
-                    pending.append((call, receiver_bindings(callback, bindings)))
-                else:
-                    pending.append((call, bindings))
-        # A wrapper without a Python frame of its own, such as a staticmethod object, still names its function.
-        wrapped = static_attribute(callback, "__wrapped__")
-        if callable(wrapped):
-            pending.append((wrapped, bindings))
-
-
-def matches_callable_frame(frame, arguments, function, bindings):
-    """Whether the frame runs the callable's function with compatible receivers and closure."""
-    code = function.__code__
-    if frame.f_code is not code or frame.f_globals is not function.__globals__:
-        return False
-    for position, receiver in bindings:
-        current = arguments[position] if position < len(arguments) else UNBOUND
-        if current is not UNBOUND and current is not receiver:
-            return False
-    # Different invocations of the same decorator can produce functions with identical code.
-    local_values = frame.f_locals
-    for name, cell in zip(code.co_freevars, function.__closure__ or ()):
-        if name not in local_values:
-            return False
         try:
-            value = cell.cell_contents
-        except ValueError as error:
-            # A cell may be empty. A Python handler interrupting this access leaves another frame.
-            if error.__traceback__.tb_next is not None:
-                raise
-            return False
-        if local_values[name] is not value:
-            return False
-    return True
+            observe_installed()
+            yield raised
+        finally:
+            # An observer left behind by an interrupted restore only passes signals on.
+            active = False
+
+
+def restore_observed_handler(signum, observer, target):
+    # A handler can replace itself, as a one-shot handler does. Keep its replacement.
+    if signal.getsignal(signum) is observer:
+        set_signal_handler(signum, target)
 
 
 def exception_chain(error):
@@ -601,153 +539,21 @@ def exception_chain(error):
         pending.extend((BaseException.__context__.__get__(exception), BaseException.__cause__.__get__(exception)))
 
 
-def runs_within(frame, ancestors):
-    """Whether a frame reaches a known caller through live frame links."""
-    while frame is not None:
-        if frame in ancestors:
-            return True
-        frame = frame.f_back
-    return False
-
-
-def tracebacks_in_call(error, earlier, forwarding_frame):
-    """Yield traceback suffixes that reach the failing I/O call."""
-    call_frames = {forwarding_frame}
-    pending = []
-    for exception in exception_chain(error):
-        traceback = BaseException.__traceback__.__get__(exception)
-        _, end = earlier.get(id(exception), (None, None))
-        # A previously linked exception can still gain new frames when it is raised again.
-        if traceback is not None and traceback is not end:
-            pending.append((traceback, end))
-    while pending:
-        unrelated = []
-        for traceback, end in pending:
-            current = traceback
-            while current is not None and current is not end and not runs_within(current.tb_frame, call_frames):
-                current = current.tb_next
-            if current is None or current is end:
-                unrelated.append((traceback, end))
-                continue
-            frames = []
-            while current is not None and current is not end:
-                frames.append(current.tb_frame)
-                current = current.tb_next
-            # Unwound generators lose f_back, but keep their position in the traceback.
-            call_frames.update(frames)
-            yield frames
-        if len(unrelated) == len(pending):
-            break
-        pending = unrelated
-
-
-def positional_arguments(frame):
-    """Return the frame's positional arguments as they are now, with UNBOUND for deleted ones."""
-    code = frame.f_code
-    arguments = frame.f_locals
-    values = [arguments.get(name, UNBOUND) for name in code.co_varnames[:code.co_argcount]]
-    if code.co_flags & inspect.CO_VARARGS:
-        varargs = arguments.get(code.co_varnames[code.co_argcount + code.co_kwonlyargcount], UNBOUND)
-        if type(varargs) is tuple:
-            values.extend(varargs)
-        elif varargs is UNBOUND:
-            values.append(UNBOUND)
-    return values
-
-
-def signal_arguments(arguments, interrupted, traceback_callers):
-    """Yield possible pairs of a signal number and an interrupted frame or one of its callers."""
-    # A handler can convert the number to an int subclass, such as signal.Signals. Reading the int value
-    # runs none of the subclass's own methods.
-    for signum, frame in zip(arguments, arguments[1:]):
-        if (
-            issubclass(type(signum), int)
-            and type(signum) is not bool
-            and type(frame) is types.FrameType
-            and (frame in traceback_callers or runs_within(interrupted, {frame}))
-        ):
-            yield int.__index__(signum), frame
-
-
-def enclosing_handler_frames(frame, reported_caller, forwarding_frame):
-    """Yield frames that could have passed the signal arguments to this frame."""
-    while frame is not None and frame is not reported_caller and frame is not forwarding_frame:
-        yield frame
-        frame = frame.f_back
-
-
-def raised_by_signal_handler(error, earlier, handlers_before, operation):
-    """Whether a Python signal handler raised the error, or an exception the error carries."""
-    forwarding_frame = BaseException.__traceback__.__get__(error).tb_frame
-    handlers_after = None
-    handlers = None
-    operation_functions = None
-
-    def is_operation_entry(frame, arguments):
-        nonlocal operation_functions
-        if frame.f_back is not forwarding_frame:
-            return False
-        if operation_functions is None:
-            operation_functions = tuple(callable_functions((operation,)))
-        return any(matches_callable_frame(frame, arguments, *callback) for callback in operation_functions)
-
-    for frames in tracebacks_in_call(error, earlier, forwarding_frame):
-        traceback_callers = set()
-        for interrupted, frame in zip(frames, frames[1:]):
-            traceback_callers.add(interrupted)
-            if frame.f_back is not interrupted:
-                continue
-            arguments = positional_arguments(frame)
-            reported_signals = tuple(signal_arguments(arguments, interrupted, traceback_callers))
-            missing_arguments = any(argument is UNBOUND for argument in arguments)
-            if not reported_signals and not missing_arguments:
-                continue
-            if handlers_after is None:
-                handlers_after = installed_signal_handlers()
-            for signum, reported_caller in reported_signals:
-                # A signal number and a frame can also be ordinary arguments to a logging helper.
-                candidates = tuple(callable_functions((handlers_before.get(signum), handlers_after.get(signum))))
-                if not candidates:
-                    continue
-                for candidate in enclosing_handler_frames(frame, reported_caller, forwarding_frame):
-                    candidate_arguments = arguments if candidate is frame else positional_arguments(candidate)
-                    if any(matches_callable_frame(candidate, candidate_arguments, *callback) for callback in candidates):
-                        # A registered wrapper can delegate the arguments, but so can stdout's own entry frame.
-                        if candidate is frame or not is_operation_entry(candidate, candidate_arguments):
-                            return True
-            if not missing_arguments:
-                continue
-            if handlers is None:
-                handlers = list(callable_functions((*handlers_before.values(), *handlers_after.values())))
-            # A nested invocation can be a handler even when it runs the same function as stdout.
-            if any(matches_callable_frame(frame, arguments, *callback) for callback in handlers):
-                if not is_operation_entry(frame, arguments):
-                    return True
-    return False
-
-
-def try_forwarding_call(operation, *args, method=None):
+def try_forwarding_call(operation, *args, method=None, failures=(OSError, ValueError)):
     """Return the call's success and result, propagating an exception from a Python signal handler."""
-    # Retain the exceptions so their ids stay valid throughout the call.
-    earlier = {
-        id(exception): (exception, BaseException.__traceback__.__get__(exception))
-        for exception in exception_chain(sys.exc_info()[1])
-    }
-    # A one-shot handler can replace itself before it raises.
-    handlers = installed_signal_handlers()
-    resolved_operation = None
-    try:
-        if method is not None:
-            operation = getattr(operation, method)
-        resolved_operation = operation
-        return True, operation(*args)
-    except TimeoutError:
-        # A host deadline must reach the host even when render cannot trace it to a handler.
-        raise
-    except (OSError, ValueError) as error:
-        if raised_by_signal_handler(error, earlier, handlers, resolved_operation):
+    with observe_signal_handlers() as handler_errors:
+        try:
+            if method is not None:
+                operation = getattr(operation, method)
+            return True, operation(*args)
+        except TimeoutError:
+            # A host deadline must reach the host even when no handler raised it.
             raise
-        return False, None
+        except failures as error:
+            # A wrapper can raise its own error from a handler's exception, or while handling it.
+            if any(exception is handled for exception in exception_chain(error) for handled in handler_errors):
+                raise
+            return False, None
 
 
 def write_render_stdout(text, *, flush=False):
@@ -783,8 +589,9 @@ def write_binary_stdout(buffer, data):
                 # A raw stream returns None when a non-blocking write would block.
                 return False
             if buffer_type is weakref.ProxyType or buffer_type is weakref.CallableProxyType:
-                # Only standard weak reference proxies need a dynamic check of their target.
-                classified, raw = try_forwarding_call(isinstance, buffer, io.RawIOBase)
+                # Only standard weak reference proxies need a dynamic check of their target. The target's
+                # __class__ can raise anything, or its referent can be gone. Either way forwarding stops.
+                classified, raw = try_forwarding_call(isinstance, buffer, io.RawIOBase, failures=(Exception,))
                 if not classified or raw:
                     return False
         if not issubclass(type(written), int) or type(written) is bool:
@@ -800,7 +607,8 @@ def write_binary_stdout(buffer, data):
 
 def uses_text_wrapper_write(stream):
     """Whether the stream writes through io.TextIOWrapper.write, which encodes text into its buffer."""
-    if not isinstance(stream, io.TextIOWrapper):
+    # The real type binds the C methods below. A proxy or a __class__ property gets the text path.
+    if not issubclass(type(stream), io.TextIOWrapper):
         return False
     write = stream.write
     return type(write) is types.BuiltinMethodType and write == io.TextIOWrapper.write.__get__(stream)

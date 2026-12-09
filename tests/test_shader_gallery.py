@@ -899,7 +899,7 @@ class RenderRecoveryTests(unittest.TestCase):
         signal_mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
         self.addCleanup(lambda: self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []), signal_mask))
 
-    def run_render(self, selected=None, *, omit_source=False, during_native=None, stderr=None):
+    def run_render(self, selected=None, *, omit_source=False, during_native=None, stdout=None, stderr=None):
         def fake_run(command, *, check):
             if during_native is not None:
                 during_native()
@@ -913,7 +913,9 @@ class RenderRecoveryTests(unittest.TestCase):
                 Path(command[-1]).write_bytes(b"encoded still")
 
         self.native = mock.Mock(side_effect=fake_run)
-        stdout = self.stdout = io.StringIO()
+        if stdout is None:
+            stdout = io.StringIO()
+        self.stdout = stdout
         if stderr is None:
             stderr = io.StringIO()
         with mock.patch.object(GALLERY["shutil"], "which", side_effect=lambda name: f"/test/{name}"):
@@ -1529,6 +1531,40 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 self.assertEqual(attempts, [nonblocking, fcntl.LOCK_EX, fcntl.LOCK_UN, nonblocking, fcntl.LOCK_EX])
                 self.assert_provenance_rebuilt()
 
+    def test_render_succeeds_when_status_output_cannot_be_written(self):
+        original_flock = fcntl.flock
+        nonblocking = fcntl.LOCK_EX | fcntl.LOCK_NB
+
+        def closed_pipe():
+            reader, writer = os.pipe()
+            os.close(reader)
+            return io.TextIOWrapper(os.fdopen(writer, "wb", buffering=0), write_through=True)
+
+        def closed_text():
+            stream = io.StringIO()
+            stream.close()
+            return stream
+
+        # A closed pipe raises BrokenPipeError and a closed stream raises ValueError.
+        for open_stdout in (closed_pipe, closed_text):
+            with self.subTest(stdout=open_stdout.__name__):
+                attempts = []
+
+                def flock(descriptor, operation):
+                    attempts.append(operation)
+                    if operation == nonblocking:
+                        raise BlockingIOError(errno.EWOULDBLOCK, "Resource temporarily unavailable")
+                    return original_flock(descriptor, operation)
+
+                # Library callers get the same best-effort status output as the CLI. The tool path,
+                # both lock waits, and the final line all write to stdout.
+                with contextlib.closing(open_stdout()) as stdout, mock.patch.object(fcntl, "flock", flock):
+                    self.run_render(stdout=stdout)
+
+                self.assertEqual(attempts, [nonblocking, fcntl.LOCK_EX, fcntl.LOCK_UN, nonblocking, fcntl.LOCK_EX])
+                self.native.assert_called()
+                self.assert_provenance_rebuilt()
+
     def test_busy_probe_confirms_a_read_only_descriptor_can_lock_before_native_work(self):
         original = self.gallery_snapshot()
         original_open = os.open
@@ -1561,9 +1597,10 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         self.native.assert_not_called()
         self.assertEqual(self.gallery_snapshot(), original)
 
-    def test_wait_notice_output_errors_are_not_reported_as_lock_errors(self):
+    def test_wait_notice_output_errors_do_not_fail_render(self):
         original_flock = fcntl.flock
         original_print = print
+        notices = []
 
         def flock(descriptor, operation):
             if operation == fcntl.LOCK_EX | fcntl.LOCK_NB:
@@ -1572,16 +1609,18 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
 
         def closed_pipe_print(*args, **kwargs):
             if args and str(args[0]).startswith("Waiting for another gallery render"):
+                notices.append(args[0])
                 raise BrokenPipeError(errno.EPIPE, "Broken pipe")
             return original_print(*args, **kwargs)
 
+        # The notice is neither reported as a lock error nor allowed to fail the render, including after native work.
         with mock.patch.object(fcntl, "flock", flock):
             with mock.patch.dict(self.render.__globals__, {"print": closed_pipe_print}):
-                with self.assertRaises(BrokenPipeError) as caught:
-                    self.run_render()
+                self.run_render()
 
-        self.assertIsNone(caught.exception.filename)
-        self.native.assert_not_called()
+        self.assertEqual(notices, [self.WAIT_NOTICE] * 2)
+        self.native.assert_called()
+        self.assert_provenance_rebuilt()
 
     def test_render_stops_publishing_when_the_lock_file_is_replaced(self):
         replaced_error = r"^gallery/\.render\.lock: lock file was replaced while this render was running"
@@ -2415,6 +2454,55 @@ else:
         self.native.assert_called()
         self.assert_provenance_rebuilt()
 
+    @staticmethod
+    def detached_text():
+        stream = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        stream.detach()
+        return stream
+
+    def test_stream_checks_treat_a_stderr_without_a_buffer_as_blocking(self):
+        # Reading the buffer of either wrapper raises ValueError.
+        for state, stream in (
+            ("detached", self.detached_text()), ("uninitialized", io.TextIOWrapper.__new__(io.TextIOWrapper)),
+        ):
+            with self.subTest(stream=state):
+                self.assertFalse(GALLERY["in_memory_stream"](stream))
+                self.assertFalse(GALLERY["output_cannot_block"](stream))
+                with mock.patch.object(sys, "stderr", stream):
+                    self.assertEqual(GALLERY["prepare_publication_stderr"](), (stream, None, False))
+
+    def test_render_succeeds_with_a_detached_stderr(self):
+        # setUp leaves corrupt provenance, so a full render warns before native work that it will rebuild it.
+        self.run_render(stderr=self.detached_text())
+
+        self.native.assert_called()
+        self.assert_provenance_rebuilt()
+
+    def test_render_returns_after_a_stop_when_stderr_is_detached_during_publication(self):
+        self.prepare_partial_install()
+        delivered = []
+        prepare = self.render.__globals__["prepare_publication_stderr"]
+
+        def record(signum, frame):
+            delivered.append(signum)
+
+        def detach_after_prepare():
+            warning_output = prepare()
+            # Render now finds stderr replaced, so it checks whether a direct write could block.
+            sys.stderr = self.detached_text()
+            return warning_output
+
+        with contextlib.ExitStack() as stack:
+            stack.callback(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, record))
+            stack.enter_context(self.recovered_preview_rename(stop=signal.SIGTERM))
+            stack.enter_context(mock.patch.dict(self.render.__globals__, {
+                "prepare_publication_stderr": detach_after_prepare,
+            }))
+            self.run_render()
+
+        self.assertEqual(delivered, [signal.SIGTERM])
+        self.assert_provenance_rebuilt()
+
     CLI_RENDER_PROBE = r"""
 import argparse
 import errno
@@ -2871,6 +2959,36 @@ except RuntimeError as error:
                     self.assertEqual(process.wait(timeout=5), 0)
                     self.assertEqual(process.stderr.read(), b"")
                 self.assert_provenance_rebuilt()
+                self.assertFalse(self.temporary_outputs())
+
+    def test_cli_status_ignores_a_stdout_pipe_closed_before_the_publication_lock_wait(self):
+        # The wait notice is the first stdout write, after native work. A replaced lock then fails the render.
+        for replace_lock in (False, True):
+            with self.subTest(replace_lock=replace_lock):
+                self.prepare_partial_install()
+                original = self.gallery_snapshot()
+                with self.paused_render_cli("lock", signal.SIGINT, stdout="closed", stderr="pipe") as (process, control):
+                    try:
+                        with self.lock.open("r+b") as lock:
+                            fcntl.flock(lock, fcntl.LOCK_EX)
+                            control.sendall(b"g")
+                            self.assertEqual(control.recv(1), b"w")
+                            if replace_lock:
+                                self.lock.unlink()
+                                self.lock.touch()
+                        self.assertEqual(process.wait(timeout=5), 1 if replace_lock else 0)
+                        error_output = process.stderr.read().decode()
+                    finally:
+                        self.lock.touch(exist_ok=True)
+                if replace_lock:
+                    # Text left buffered by the failed notice must not turn status 1 into 120 at exit.
+                    self.assertIn("lock file was replaced", error_output)
+                    self.assertNotIn("Exception ignored", error_output)
+                    # The replacement lock file is empty too, so nothing in gallery/ changed.
+                    self.assertEqual(self.gallery_snapshot(), original)
+                else:
+                    self.assertEqual(error_output, "")
+                    self.assert_provenance_rebuilt()
                 self.assertFalse(self.temporary_outputs())
 
     def test_cli_exits_on_ctrl_c_while_flushing_a_full_stdout(self):

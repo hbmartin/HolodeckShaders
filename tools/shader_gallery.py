@@ -332,14 +332,17 @@ def set_signal_handler(signum, handler):
 
 
 def in_memory_stream(stream):
-    return (
-        (isinstance(stream, io.StringIO) and stream.write == io.StringIO.write.__get__(stream))
-        or (
-            isinstance(stream, io.TextIOWrapper)
-            and stream.write == io.TextIOWrapper.write.__get__(stream)
-            and type(io.TextIOWrapper.buffer.__get__(stream)) is io.BytesIO
+    # A detached or uninitialized wrapper raises ValueError when its buffer is read.
+    with suppress(ValueError):
+        return (
+            (isinstance(stream, io.StringIO) and stream.write == io.StringIO.write.__get__(stream))
+            or (
+                isinstance(stream, io.TextIOWrapper)
+                and stream.write == io.TextIOWrapper.write.__get__(stream)
+                and type(io.TextIOWrapper.buffer.__get__(stream)) is io.BytesIO
+            )
         )
-    )
+    return False
 
 
 def output_cannot_block(stream):
@@ -349,7 +352,11 @@ def output_cannot_block(stream):
     # A wrapper can expose a regular file's descriptor while also writing somewhere else.
     if type(stream) is not io.TextIOWrapper or stream.write != io.TextIOWrapper.write.__get__(stream):
         return False
-    buffer = stream.buffer
+    try:
+        buffer = stream.buffer
+    except ValueError:
+        # A detached or uninitialized wrapper has no buffer to check.
+        return False
     buffer_type = type(buffer)
     if buffer_type not in (io.FileIO, io.BufferedWriter, io.BufferedRandom):
         return False
@@ -459,6 +466,12 @@ def warn_quietly(message):
     if sys.stderr is not None:
         with suppress(OSError, ValueError):
             warn(message)
+
+
+def print_status(message, *, flush=False):
+    # Status lines are informational, so output that cannot be written must not change a render's outcome.
+    with suppress(OSError, ValueError):
+        print(message, flush=flush)
 
 
 def read_json(root, path, *, object_pairs_hook=None, parse_int=int, parent_fd=None):
@@ -613,7 +626,7 @@ def try_render_lock(descriptor):
 
 
 def wait_for_render_lock(descriptor):
-    print(f"Waiting for another gallery render to finish publishing ({RENDER_LOCK_PATH})", flush=True)
+    print_status(f"Waiting for another gallery render to finish publishing ({RENDER_LOCK_PATH})", flush=True)
     with file_io(RENDER_LOCK_PATH):
         fcntl.flock(descriptor, fcntl.LOCK_EX)
 
@@ -892,8 +905,7 @@ def render(root, index, args, *, cli=False):
         )
 
     if not pending_stops:
-        with suppress(OSError, ValueError) if cli else nullcontext():
-            print(f"Rendered {len(shader_ids)} gallery stills in {root / PREVIEW_DIRECTORY}")
+        print_status(f"Rendered {len(shader_ids)} gallery stills in {root / PREVIEW_DIRECTORY}")
 
 
 def publish_render(
@@ -964,7 +976,7 @@ def stage_render(root, shader_ids, preview_times, provenance, scratch):
 
     python = str(Path(sys.executable).absolute())
     tool = str(Path(installed_tool).absolute())
-    print(f"Using Holodeck shader tool: {tool}", flush=True)
+    print_status(f"Using Holodeck shader tool: {tool}", flush=True)
     subprocess.run(
         [python, "-I", str(root / "tools/checker_bootstrap.py"),
          "verify-native", "--tool", tool, "--python", python],
@@ -1621,6 +1633,9 @@ def main():
             else:
                 build(root, checker_artifact=args.checker_artifact)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            # A status line that could not be written stays buffered. Its failed flush at exit would make the
+            # exit status 120.
+            discard_unwritable_output(sys.stdout)
             try:
                 parser.exit(1, f"shader gallery: {error}\n")
             except (OSError, SystemExit):

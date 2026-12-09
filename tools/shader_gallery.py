@@ -6,6 +6,7 @@ import codecs
 from contextlib import contextmanager, ExitStack, nullcontext, suppress
 import errno
 import fcntl
+import functools
 import hashlib
 import html
 import inspect
@@ -26,6 +27,7 @@ import tempfile
 import termios
 import threading
 from time import monotonic
+import types
 
 
 REPOSITORY = "https://github.com/hbmartin/HolodeckShaders"
@@ -52,6 +54,10 @@ RENDER_LOCK_RESTORE_INSTRUCTIONS = (
 TERMINATION_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DUPLICATE_TIMESTAMP = object()
+# An argument that a signal handler deleted before it raised.
+UNBOUND = object()
+# The most exception links and handler wrappers render follows when it looks for a handler exception.
+INSPECTION_LIMIT = 64
 SHADER_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 KEY_REPR = reprlib.Repr()
 KEY_REPR.maxstring = 120
@@ -338,11 +344,7 @@ def in_memory_stream(stream):
     with suppress(ValueError):
         return (
             (isinstance(stream, io.StringIO) and stream.write == io.StringIO.write.__get__(stream))
-            or (
-                isinstance(stream, io.TextIOWrapper)
-                and stream.write == io.TextIOWrapper.write.__get__(stream)
-                and type(io.TextIOWrapper.buffer.__get__(stream)) is io.BytesIO
-            )
+            or (uses_text_wrapper_write(stream) and type(io.TextIOWrapper.buffer.__get__(stream)) is io.BytesIO)
         )
     return False
 
@@ -470,35 +472,142 @@ def warn_quietly(message):
             warn(message)
 
 
-def raised_by_signal_handler(traceback):
-    # Python calls the handler with (signum, interrupted_frame). Look at the actual
-    # dispatch so decorators and changes to the installed handlers do not obscure it.
-    interrupted = None
-    while traceback is not None:
-        frame = traceback.tb_frame
-        if interrupted is not None and frame.f_back is interrupted:
-            code = frame.f_code
-            arguments = frame.f_locals
-            positional = [arguments.get(name) for name in code.co_varnames[:code.co_argcount]]
-            if code.co_flags & inspect.CO_VARARGS:
-                varargs_name = code.co_varnames[code.co_argcount + code.co_kwonlyargcount]
-                varargs = arguments.get(varargs_name)
-                if type(varargs) is tuple:
-                    positional.extend(varargs)
-            for signum, argument in zip(positional, positional[1:]):
-                if argument is interrupted and type(signum) is int and signum in signal.valid_signals():
+def installed_signal_handlers():
+    """Return the handlers installed now, without reading their attributes."""
+    handlers = []
+    for signum in signal.valid_signals():
+        with suppress(OSError, ValueError):
+            handlers.append(signal.getsignal(signum))
+    return handlers
+
+
+def handler_attribute(handler, name):
+    # A host's handler can have attributes that raise when they are read.
+    try:
+        return getattr(handler, name, None)
+    except Exception:
+        return None
+
+
+def signal_handler_codes(handlers):
+    """Return the code objects that the handlers, and the functions they wrap, run."""
+    codes = set()
+    pending = list(handlers)
+    seen = {}
+    while pending and len(seen) < INSPECTION_LIMIT:
+        handler = pending.pop()
+        # Dispositions such as SIG_DFL are ints.
+        if handler is None or isinstance(handler, int) or id(handler) in seen:
+            continue
+        # Keep each handler alive so its id is not reused while the walk continues.
+        seen[id(handler)] = handler
+        if isinstance(handler, functools.partial):
+            pending.append(handler.func)
+            continue
+        code = handler_attribute(handler, "__code__")
+        if isinstance(code, types.CodeType):
+            codes.add(code)
+        else:
+            # A callable instance runs its class's __call__. Read the class itself, not its metaclass.
+            owner = next((owner for owner in type(handler).__mro__ if "__call__" in vars(owner)), None)
+            if owner is not None:
+                pending.append(vars(owner)["__call__"])
+        # Methods, staticmethods, and classmethods set __func__. lru_cache and functools.wraps set __wrapped__.
+        pending.extend(handler_attribute(handler, name) for name in ("__func__", "__wrapped__"))
+    return codes
+
+
+def exception_chain(error):
+    """Yield the error and the exceptions it carries as its cause or context."""
+    pending = [error]
+    seen = {}
+    while pending and len(seen) < INSPECTION_LIMIT:
+        exception = pending.pop()
+        if exception is None or id(exception) in seen:
+            continue
+        seen[id(exception)] = exception
+        yield exception
+        # A Python wrapper can raise its own error from a handler's exception, or while handling it.
+        pending.extend((exception.__context__, exception.__cause__))
+
+
+def runs_within(frame, ancestor):
+    """Whether the frame is the ancestor or was called from it, directly or indirectly."""
+    while frame is not None:
+        if frame is ancestor:
+            return True
+        frame = frame.f_back
+    return False
+
+
+def positional_arguments(frame):
+    """Return the frame's positional arguments as they are now, with UNBOUND for deleted ones."""
+    code = frame.f_code
+    arguments = frame.f_locals
+    values = [arguments.get(name, UNBOUND) for name in code.co_varnames[:code.co_argcount]]
+    if code.co_flags & inspect.CO_VARARGS:
+        varargs = arguments.get(code.co_varnames[code.co_argcount + code.co_kwonlyargcount], UNBOUND)
+        if type(varargs) is tuple:
+            values.extend(varargs)
+        elif varargs is UNBOUND:
+            values.append(UNBOUND)
+    return values
+
+
+def signal_number(value):
+    # A handler can convert the number Python passes to signal.Signals.
+    try:
+        return isinstance(value, int) and not isinstance(value, bool) and value in signal.valid_signals()
+    except Exception:
+        return False
+
+
+def called_with_signal(arguments, interrupted):
+    """Whether the arguments hold the signal number and interrupted frame that Python passes a handler."""
+    # A handler can replace the frame argument with one of its callers.
+    return any(
+        isinstance(frame, types.FrameType) and signal_number(signum) and runs_within(interrupted, frame)
+        for signum, frame in zip(arguments, arguments[1:])
+    )
+
+
+def raised_by_signal_handler(error, handlers_before):
+    """Whether a Python signal handler raised the error, or an exception the error carries."""
+    if error.__traceback__ is None:
+        return False
+    # A handler counts only if it interrupted the failed call. A host can call render while it handles an
+    # earlier deadline, and a stdout error raised then carries that exception as its context.
+    caller = error.__traceback__.tb_frame
+    handler_codes = None
+    for exception in exception_chain(error):
+        # Python calls a handler from the frame it interrupts.
+        interrupted = None
+        traceback = exception.__traceback__
+        while traceback is not None:
+            frame = traceback.tb_frame
+            if interrupted is not None and frame.f_back is interrupted and runs_within(interrupted, caller):
+                arguments = positional_arguments(frame)
+                if called_with_signal(arguments, interrupted):
                     return True
-        interrupted = frame
-        traceback = traceback.tb_next
+                # A handler can delete its arguments before it raises. Then only its code identifies it.
+                if any(argument is UNBOUND for argument in arguments):
+                    if handler_codes is None:
+                        handler_codes = signal_handler_codes([*handlers_before, *installed_signal_handlers()])
+                    if frame.f_code in handler_codes:
+                        return True
+            interrupted = frame
+            traceback = traceback.tb_next
     return False
 
 
 def try_stdout_call(stream, operation, *args):
-    """Return the call's success and result, propagating a host signal exception."""
+    """Return the call's success and result, propagating an exception from a Python signal handler."""
+    # A one-shot handler can replace itself before it raises.
+    handlers = installed_signal_handlers()
     try:
         return True, getattr(stream, operation)(*args)
     except (OSError, ValueError) as error:
-        if raised_by_signal_handler(error.__traceback__):
+        if raised_by_signal_handler(error, handlers):
             raise
         return False, None
 
@@ -515,21 +624,64 @@ def write_render_stdout(text, *, flush=False):
 def native_stdout_chunks(descriptor, size):
     offset = 0
     while offset < size:
-        chunk = os.pread(descriptor, min(size - offset, NATIVE_STDOUT_CHUNK_SIZE), offset)
-        if not chunk:
+        # A failed read loses only forwarded output, like a failed stdout write.
+        read, chunk = try_stdout_call(os, "pread", descriptor, min(size - offset, NATIVE_STDOUT_CHUNK_SIZE), offset)
+        if not read or not chunk:
             return
         yield chunk
         offset += len(chunk)
 
 
-def write_binary_stdout(buffer, chunk):
-    remaining = memoryview(chunk)
-    while remaining:
-        success, written = try_stdout_call(buffer, "write", remaining)
-        if not success or written is None or written <= 0:
+def writes_raw_file(buffer):
+    return isinstance(buffer, io.FileIO) and buffer.write == io.FileIO.write.__get__(buffer)
+
+
+def write_binary_stdout(buffer, data):
+    # TextIOWrapper passes its buffer bytes and ignores what write returns. Render does the same, except
+    # that it finishes a write that reports writing only part of the data.
+    while data:
+        success, written = try_stdout_call(buffer, "write", data)
+        if not success:
             return False
-        remaining = remaining[written:]
+        if written is None and writes_raw_file(buffer):
+            # The descriptor is non-blocking and would block.
+            return False
+        if type(written) is not int or written >= len(data):
+            return True
+        if written <= 0:
+            return False
+        data = data[written:]
     return True
+
+
+def uses_text_wrapper_write(stream):
+    """Whether the stream writes through io.TextIOWrapper.write, which encodes text into its buffer."""
+    return isinstance(stream, io.TextIOWrapper) and stream.write == io.TextIOWrapper.write.__get__(stream)
+
+
+def text_stream_encoding(stream):
+    """Return the encoding a custom stream reports, unless it is UTF-8 or unknown."""
+    handlers = installed_signal_handlers()
+    try:
+        encoding = getattr(stream, "encoding", None)
+        return None if codecs.lookup(encoding).name == "utf-8" else encoding
+    except (LookupError, TypeError):
+        return None
+    except (OSError, ValueError) as error:
+        # A wrapper can read the encoding of a detached stream. Its writes then fail too.
+        if raised_by_signal_handler(error, handlers):
+            raise
+        return None
+
+
+def representable_text(text, encoding):
+    """Replace characters that the encoding cannot represent with backslash escapes."""
+    if encoding is None:
+        return text
+    try:
+        return text.encode(encoding, errors="backslashreplace").decode(encoding)
+    except (LookupError, UnicodeError):
+        return text
 
 
 def forward_native_stdout(output):
@@ -542,12 +694,13 @@ def forward_native_stdout(output):
     if size == 0:
         return
     chunks = native_stdout_chunks(descriptor, size)
-    if type(stream) is io.TextIOWrapper:
+    if uses_text_wrapper_write(stream):
         # Flush earlier text before forwarding native bytes, which can use a different encoding.
         flushed, _ = try_stdout_call(stream, "flush")
         if not flushed:
             return
-        buffer = stream.buffer
+        # The stream's own write uses this buffer, even if a subclass overrides the attribute.
+        buffer = io.TextIOWrapper.buffer.__get__(stream)
         for chunk in chunks:
             if not write_binary_stdout(buffer, chunk):
                 return
@@ -555,8 +708,9 @@ def forward_native_stdout(output):
         return
 
     # A wrapper can expose its underlying buffer without using it for the wrapper's writes.
+    encoding = text_stream_encoding(stream)
     for text in codecs.iterdecode(chunks, "utf-8", errors="replace"):
-        written, _ = try_stdout_call(stream, "write", text)
+        written, _ = try_stdout_call(stream, "write", representable_text(text, encoding))
         if not written:
             return
     try_stdout_call(stream, "flush")

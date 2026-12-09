@@ -6,6 +6,7 @@ import codecs
 from contextlib import contextmanager, ExitStack, nullcontext, suppress
 import errno
 import fcntl
+import functools
 import hashlib
 import html
 import io
@@ -25,6 +26,7 @@ import tempfile
 import termios
 import threading
 from time import monotonic
+import types
 
 
 REPOSITORY = "https://github.com/hbmartin/HolodeckShaders"
@@ -468,19 +470,93 @@ def warn_quietly(message):
             warn(message)
 
 
+def signal_handler_codes():
+    """Return the code objects of the Python signal handlers installed now."""
+    codes = set()
+    for signum in signal.valid_signals():
+        try:
+            handler = signal.getsignal(signum)
+        except (OSError, ValueError):
+            continue
+        code = signal_handler_code(handler)
+        if code is not None:
+            codes.add(code)
+    return codes
+
+
+def signal_handler_code(handler):
+    """Return the code object a handler runs, or None for a disposition or a builtin."""
+    if handler is None or isinstance(handler, int):
+        return None
+    while True:
+        if isinstance(handler, functools.partial):
+            handler = handler.func
+        elif isinstance(handler, types.MethodType):
+            handler = handler.__func__
+        else:
+            break
+    code = getattr(handler, "__code__", None)
+    if isinstance(code, types.CodeType):
+        return code
+    # A callable instance runs its class's __call__. Read the class itself, not its metaclass.
+    for owner in type(handler).__mro__:
+        call = vars(owner).get("__call__")
+        if call is not None:
+            code = getattr(call, "__code__", None)
+            return code if isinstance(code, types.CodeType) else None
+    return None
+
+
+def raised_by_signal_handler(traceback, handlers):
+    while traceback is not None:
+        if traceback.tb_frame.f_code in handlers:
+            return True
+        traceback = traceback.tb_next
+    return False
+
+
+@contextmanager
+def best_effort_stdout():
+    """Ignore stdout failures, but let an exception from a Python signal handler cancel the render."""
+    # A one-shot handler can reset itself before it raises.
+    handlers = signal_handler_codes()
+    try:
+        yield
+    except (OSError, ValueError) as error:
+        # A handler such as a host deadline can raise either type while a write is blocked. Its frame is
+        # in the traceback, whether the stream is built in or a Python wrapper.
+        if raised_by_signal_handler(error.__traceback__, handlers | signal_handler_codes()):
+            raise
+
+
 def write_render_stdout(text, *, flush=False):
     stream = sys.stdout
     if stream is None:
         return
-    try:
+    with best_effort_stdout():
         stream.write(text)
         if flush:
             stream.flush()
-    except (OSError, ValueError) as error:
-        # Built-in stream failures originate at the write or flush call. A Python signal handler
-        # or stream callback adds a frame and may be cancelling the render.
-        if error.__traceback__.tb_next is not None:
-            raise
+
+
+def forward_native_stdout(output):
+    stream = sys.stdout
+    # Writing nothing must not flush a stdout that could block on a full pipe.
+    if stream is None or os.fstat(output.fileno()).st_size == 0:
+        return
+    output.seek(0)
+    with best_effort_stdout():
+        buffer = getattr(stream, "buffer", None)
+        if buffer is None:
+            # A text-only stream, such as io.StringIO or a wrapper without a binary buffer.
+            stream.write(output.read().decode("utf-8", errors="replace"))
+            stream.flush()
+        else:
+            # Native output, such as a frame path, need not be valid in the stream's encoding.
+            # Flush first so earlier status lines stay ahead of it.
+            stream.flush()
+            shutil.copyfileobj(output, buffer)
+            buffer.flush()
 
 
 def print_status(message, *, flush=False):
@@ -979,11 +1055,12 @@ def publish_render(
             raise
 
 
-def run_render_command(command):
-    # Give the child a stdout reader even if the gallery's own reader goes away during the command.
-    result = subprocess.run(command, stdout=subprocess.PIPE)
-    if result.stdout:
-        write_render_stdout(result.stdout.decode("utf-8", errors="replace"), flush=True)
+def run_render_command(command, scratch):
+    # A file gives the child a stdout that stays writable even if the gallery's own reader goes away.
+    # Render waits for the child to exit, not for a background process that inherited the file to close it.
+    with tempfile.TemporaryFile(dir=scratch) as output:
+        result = subprocess.run(command, stdout=output)
+        forward_native_stdout(output)
     result.check_returncode()
 
 
@@ -1001,9 +1078,11 @@ def stage_render(root, shader_ids, preview_times, provenance, scratch):
     run_render_command(
         [python, "-I", str(root / "tools/checker_bootstrap.py"),
          "verify-native", "--tool", tool, "--python", python],
+        scratch,
     )
     run_render_command(
         [tool, "library", "validate", str(root), "--compile", "--python", python],
+        scratch,
     )
 
     for shader_id in shader_ids:
@@ -1013,6 +1092,7 @@ def stage_render(root, shader_ids, preview_times, provenance, scratch):
             [tool, "library", "render", str(root), "shader", shader_id,
              "--times", str(time), "--width", str(WIDTH), "--height", str(HEIGHT),
              "--output-dir", str(rendered), "--python", python],
+            scratch,
         )
         assembled = rendered / "source.metal"
         if not assembled.is_file():
@@ -1024,6 +1104,7 @@ def stage_render(root, shader_ids, preview_times, provenance, scratch):
         preview = scratch / f"{shader_id}.webp"
         run_render_command(
             [encoder, "-quiet", "-q", "85", "-sharp_yuv", str(images[0]), "-o", str(preview)],
+            scratch,
         )
         provenance[shader_id] = {
             "sourceSha256": file_hash(assembled),

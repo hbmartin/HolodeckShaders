@@ -1,10 +1,13 @@
 import contextlib
 import errno
 import fcntl
+import functools
 import html
 import importlib
 import importlib.util
+import inspect
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -18,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -25,6 +29,27 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 GALLERY = runpy.run_path(str(ROOT / "tools/shader_gallery.py"))
+
+
+class DelegatingStdout:
+    """A Python stdout wrapper, such as a tee or a notebook stream, with no binary buffer."""
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def write(self, text):
+        return self.stream.write(text)
+
+    def flush(self):
+        return self.stream.flush()
+
+
+def stack_names(frame):
+    names = []
+    while frame is not None:
+        names.append(frame.f_code.co_name)
+        frame = frame.f_back
+    return names
 
 
 class PreviewTimesTests(unittest.TestCase):
@@ -876,6 +901,95 @@ sys.exit(1)
         self.assertIn("unknown indexed shaders: unlisted", content)
 
 
+class SignalHandlerCodeTests(unittest.TestCase):
+    def test_finds_the_code_each_kind_of_python_handler_runs(self):
+        class Deadline:
+            def expire(self, signum, frame):
+                pass
+
+            def __call__(self, signum, frame):
+                pass
+
+        def expire(signum, frame, *, reason):
+            pass
+
+        deadline = Deadline()
+        self.addCleanup(signal.signal, signal.SIGUSR1, signal.getsignal(signal.SIGUSR1))
+        for handler, code in (
+            (expire, expire.__code__),
+            (deadline.expire, Deadline.expire.__code__),
+            (functools.partial(expire, reason="host"), expire.__code__),
+            (functools.partial(deadline.expire), Deadline.expire.__code__),
+            (deadline, Deadline.__call__.__code__),
+        ):
+            with self.subTest(handler=handler):
+                signal.signal(signal.SIGUSR1, handler)
+                self.assertIn(code, GALLERY["signal_handler_codes"]())
+
+    def test_dispositions_and_builtins_have_no_handler_code(self):
+        # A disposition's class is an enum, whose metaclass defines a Python __call__.
+        for handler in (None, signal.SIG_DFL, signal.SIG_IGN, signal.default_int_handler, print):
+            with self.subTest(handler=handler):
+                self.assertIsNone(GALLERY["signal_handler_code"](handler))
+
+
+class NativeCommandOutputTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.scratch = Path(scratch.name)
+
+    def run_command(self, script, *args, stdout):
+        with contextlib.redirect_stdout(stdout):
+            GALLERY["run_render_command"]([sys.executable, "-I", "-c", script, *map(str, args)], self.scratch)
+
+    def test_a_background_process_holding_stdout_does_not_delay_render(self):
+        holder_pid = self.scratch / "holder.pid"
+        script = (
+            "import subprocess, sys\n"
+            "holder = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(30)'])\n"
+            "with open(sys.argv[1], 'w') as pid:\n"
+            "    pid.write(str(holder.pid))\n"
+            "print('done')\n"
+        )
+
+        def stop_holder():
+            with contextlib.suppress(OSError, ValueError):
+                os.kill(int(holder_pid.read_text()), signal.SIGKILL)
+
+        self.addCleanup(stop_holder)
+        stdout = io.TextIOWrapper(io.BytesIO(), write_through=True)
+        started = time.monotonic()
+        self.run_command(script, holder_pid, stdout=stdout)
+
+        # A pipe would keep render waiting until the holder exits.
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(stdout.buffer.getvalue(), b"done\n")
+        self.assertEqual(list(self.scratch.iterdir()), [holder_pid])
+
+    def test_native_stdout_is_forwarded_unchanged(self):
+        output = "Validated\n/Users/josé/frame.png\n".encode() + b"caf\xe9\n"
+        script = "import sys\nsys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))\n"
+        # Native paths need not be valid in the stream's encoding.
+        ascii_stdout = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
+        ascii_stdout.write("Using Holodeck shader tool\n")
+        self.run_command(script, output.hex(), stdout=ascii_stdout)
+        self.assertEqual(ascii_stdout.buffer.getvalue(), b"Using Holodeck shader tool\n" + output)
+
+        # A text-only stream gets decoded text.
+        text_stdout = io.StringIO()
+        self.run_command(script, output.hex(), stdout=text_stdout)
+        self.assertEqual(text_stdout.getvalue(), "Validated\n/Users/josé/frame.png\ncaf�\n")
+
+    def test_failed_command_forwards_its_output_before_raising(self):
+        stdout = io.StringIO()
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            self.run_command("print('partial summary')\nraise SystemExit(3)\n", stdout=stdout)
+        self.assertEqual(caught.exception.returncode, 3)
+        self.assertEqual(stdout.getvalue(), "partial summary\n")
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+
 class RenderRecoveryTests(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -899,11 +1013,18 @@ class RenderRecoveryTests(unittest.TestCase):
         signal_mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
         self.addCleanup(lambda: self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, []), signal_mask))
 
-    def run_render(self, selected=None, *, omit_source=False, during_native=None, stdout=None, stderr=None):
+    def run_render(
+        self, selected=None, *, omit_source=False, during_native=None, stdout=None, stderr=None, native_output=b"",
+    ):
         def fake_run(command, *, stdout):
-            self.assertEqual(stdout, subprocess.PIPE)
+            # A file, unlike a pipe, lets run() wait for the child itself, with Python's grace
+            # period after Ctrl-C, rather than for every process that inherits its stdout.
+            self.assertIsNot(stdout, subprocess.PIPE)
+            self.assertTrue(stat.S_ISREG(os.fstat(stdout.fileno()).st_mode))
             if during_native is not None:
                 during_native()
+            if command[1:3] == ["library", "validate"]:
+                os.write(stdout.fileno(), native_output)
             if command[1:3] == ["library", "render"]:
                 output = Path(command[command.index("--output-dir") + 1])
                 output.mkdir()
@@ -912,7 +1033,7 @@ class RenderRecoveryTests(unittest.TestCase):
                     (output / "source.metal").write_bytes(b"rendered Metal source")
             if command[0] == "/test/cwebp":
                 Path(command[-1]).write_bytes(b"encoded still")
-            return subprocess.CompletedProcess(command, 0, stdout=b"")
+            return subprocess.CompletedProcess(command, 0)
 
         self.native = mock.Mock(side_effect=fake_run)
         if stdout is None:
@@ -1547,9 +1668,10 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
             stream.close()
             return stream
 
-        # A closed pipe raises BrokenPipeError and a closed stream raises ValueError.
-        for open_stdout in (closed_pipe, closed_text):
-            with self.subTest(stdout=open_stdout.__name__):
+        # A closed pipe raises BrokenPipeError and a closed stream raises ValueError. A Python
+        # wrapper adds its own frames to the traceback, and its errors are stream failures too.
+        for open_stdout, wrapped in itertools.product((closed_pipe, closed_text), (False, True)):
+            with self.subTest(stdout=open_stdout.__name__, wrapped=wrapped):
                 attempts = []
 
                 def flock(descriptor, operation):
@@ -1559,9 +1681,10 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                     return original_flock(descriptor, operation)
 
                 # Library callers get the same best-effort status output as the CLI. The tool path,
-                # both lock waits, and the final line all write to stdout.
-                with contextlib.closing(open_stdout()) as stdout, mock.patch.object(fcntl, "flock", flock):
-                    self.run_render(stdout=stdout)
+                # both lock waits, forwarded native output, and the final line all write to stdout.
+                with contextlib.closing(open_stdout()) as stream, mock.patch.object(fcntl, "flock", flock):
+                    stdout = DelegatingStdout(stream) if wrapped else stream
+                    self.run_render(stdout=stdout, native_output=b"Validated fixture library\n")
 
                 self.assertEqual(attempts, [nonblocking, fcntl.LOCK_EX, fcntl.LOCK_UN, nonblocking, fcntl.LOCK_EX])
                 self.native.assert_called()
@@ -1603,35 +1726,72 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         original_flock = fcntl.flock
         nonblocking = fcntl.LOCK_EX | fcntl.LOCK_NB
         original = self.gallery_snapshot()
-        for exception_type in (TimeoutError, ValueError):
-            with self.subTest(exception=exception_type.__name__), contextlib.ExitStack() as cleanup:
+        main_thread = threading.main_thread().ident
+        notice_frames = {"write_render_stdout", "wait_for_render_lock"}
+        write_render_stdout = GALLERY["write_render_stdout"]
+        source, first_line = inspect.getsourcelines(write_render_stdout)
+        stream_write_line = first_line + next(number for number, line in enumerate(source) if "stream.write(" in line)
+        # The handler runs in the frame whose write blocked: render's own, or a Python wrapper's.
+        for exception_type, wrapped in itertools.product((TimeoutError, ValueError), (False, True)):
+            with self.subTest(exception=exception_type.__name__, wrapped=wrapped), contextlib.ExitStack() as cleanup:
                 attempts = []
                 interrupted = []
+                handled = threading.Event()
                 reader, writer = os.pipe()
                 pipe_reader = cleanup.enter_context(os.fdopen(reader, "rb"))
-                stdout = cleanup.enter_context(io.TextIOWrapper(os.fdopen(writer, "wb", buffering=0), write_through=True))
+                stream = cleanup.enter_context(io.TextIOWrapper(os.fdopen(writer, "wb", buffering=0), write_through=True))
+                stdout = DelegatingStdout(stream) if wrapped else stream
+
+                def writing_notice(frame, wrapped=wrapped):
+                    # The write cannot return before the handler closes the reader, so a signal sent once
+                    # render reaches it is handled there.
+                    if frame is None or not notice_frames <= set(stack_names(frame)):
+                        return False
+                    if wrapped:
+                        return frame.f_code is DelegatingStdout.write.__code__
+                    return frame.f_code is write_render_stdout.__code__ and frame.f_lineno == stream_write_line
+
+                def expire_during_notice():
+                    # A signal that arrives just before the write blocks does not interrupt it, so repeat
+                    # until the handler runs.
+                    for _ in range(1000):
+                        if handled.wait(0.01):
+                            return
+                        if writing_notice(sys._current_frames().get(main_thread)):
+                            signal.pthread_kill(main_thread, signal.SIGALRM)
+                    # Unblock the write so the test fails instead of hanging.
+                    pipe_reader.close()
+
+                deadline_thread = threading.Thread(target=expire_during_notice, daemon=True)
 
                 def flock(descriptor, operation):
                     attempts.append(operation)
                     if attempts == [nonblocking, fcntl.LOCK_UN, nonblocking]:
                         self.fill_output_pipe(writer)
-                        signal.setitimer(signal.ITIMER_REAL, 0.1)
+                        deadline_thread.start()
                         raise BlockingIOError(errno.EWOULDBLOCK, "Resource temporarily unavailable")
                     return original_flock(descriptor, operation)
 
                 def deadline(signum, frame):
-                    interrupted.append(frame.f_code.co_name)
+                    # A repeated signal can arrive after the first one cancelled the render.
+                    if handled.is_set():
+                        return
+                    interrupted.append((writing_notice(frame), stack_names(frame)))
+                    handled.set()
                     # Let a regressed render finish instead of blocking again on its final status write.
                     pipe_reader.close()
                     raise exception_type("host deadline elapsed")
 
                 cleanup.callback(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, deadline))
-                cleanup.callback(signal.setitimer, signal.ITIMER_REAL, *signal.setitimer(signal.ITIMER_REAL, 0))
+                # Stop sending signals before the original handler comes back.
+                cleanup.callback(lambda: deadline_thread.is_alive() and deadline_thread.join())
                 cleanup.enter_context(mock.patch.object(fcntl, "flock", flock))
                 with self.assertRaisesRegex(exception_type, "host deadline elapsed"):
                     self.run_render(stdout=stdout)
 
-                self.assertEqual(interrupted, ["write_render_stdout"])
+                self.assertEqual(len(interrupted), 1)
+                at_notice_write, stack = interrupted[0]
+                self.assertTrue(at_notice_write, stack)
                 self.assertEqual(attempts, [nonblocking, fcntl.LOCK_UN, nonblocking])
                 self.native.assert_called()
                 self.assertEqual(self.gallery_snapshot(), original)
@@ -3027,7 +3187,8 @@ elif args[:2] == ["library", "validate"]:
     if mode == "native-failure":
         print("Native compiler failed", file=sys.stderr)
         raise SystemExit(2)
-    print("Validated fixture library")
+    # Native output need not be valid UTF-8.
+    sys.stdout.buffer.write(b"Validated caf\\xe9 fixture library\\n")
 elif args[:2] == ["library", "render"]:
     output = Path(args[args.index("--output-dir") + 1])
     output.mkdir()
@@ -3089,11 +3250,15 @@ else:
                     self.assertEqual(error, b"")
                     self.assert_provenance_rebuilt()
                     if mode == "readable":
-                        tool_path, validated, frame_path, rendered = output.decode().splitlines()
-                        self.assertEqual(tool_path, f"Using Holodeck shader tool: {tools / 'holodeck-shader-tool'}")
-                        self.assertEqual(validated, "Validated fixture library")
-                        self.assertTrue(frame_path.endswith("/aurora/frame.png"))
-                        self.assertEqual(rendered, f"Rendered 1 gallery stills in {self.preview.parent.resolve()}")
+                        tool_path, validated, frame_path, rendered = output.splitlines()
+                        self.assertEqual(
+                            tool_path, os.fsencode(f"Using Holodeck shader tool: {tools / 'holodeck-shader-tool'}"),
+                        )
+                        self.assertEqual(validated, b"Validated caf\xe9 fixture library")
+                        self.assertTrue(frame_path.endswith(b"/aurora/frame.png"))
+                        self.assertEqual(
+                            rendered, os.fsencode(f"Rendered 1 gallery stills in {self.preview.parent.resolve()}"),
+                        )
                 self.assertFalse(self.temporary_outputs())
                 self.assertEqual(list((self.root / ".cache/gallery").iterdir()), [])
 

@@ -1,4 +1,5 @@
 import contextlib
+import enum
 import errno
 import fcntl
 import functools
@@ -1027,13 +1028,35 @@ subprocess.Popen([sys.executable, '-I', '-c', *sys.argv[2:]])
         self.assertEqual(text_stdout.getvalue(), "Validated\n/Users/josé/frame.png\ncaf�\n")
 
     def test_short_binary_writes_are_retried(self):
+        class PartialCount(enum.IntEnum):
+            ONE_BYTE = 1
+
         class ShortBuffer(io.BytesIO):
             def write(self, data):
                 return super().write(data[:3])
 
-        stdout = io.TextIOWrapper(ShortBuffer())
-        self.run_command("import sys\nsys.stdout.buffer.write(b'caf\\xe9 native output\\n')", stdout=stdout)
-        self.assertEqual(stdout.buffer.getvalue(), b"caf\xe9 native output\n")
+        class EnumCountBuffer(io.BytesIO):
+            def write(self, data):
+                super().write(data[:1])
+                return PartialCount.ONE_BYTE
+
+        for buffer_type in (ShortBuffer, EnumCountBuffer):
+            with self.subTest(buffer=buffer_type.__name__):
+                stdout = io.TextIOWrapper(buffer_type())
+                self.run_command("import sys\nsys.stdout.buffer.write(b'caf\\xe9 native output\\n')", stdout=stdout)
+                self.assertEqual(stdout.buffer.getvalue(), b"caf\xe9 native output\n")
+
+    def test_inherited_text_write_still_calls_the_wrapper_flush_after_forwarding(self):
+        snapshots = []
+
+        class CapturedText(io.TextIOWrapper):
+            def flush(self):
+                super().flush()
+                snapshots.append(self.buffer.getvalue())
+
+        stdout = CapturedText(io.BytesIO(), encoding="ascii")
+        self.run_command("print('Validated 68')", stdout=stdout)
+        self.assertEqual(snapshots, [b"", b"Validated 68\n"])
 
     def test_native_output_uses_a_tee_wrapper_write(self):
         primary = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
@@ -1043,14 +1066,18 @@ subprocess.Popen([sys.executable, '-I', '-c', *sys.argv[2:]])
         self.assertEqual(mirror.getvalue(), "native output\n")
 
     def test_text_forwarding_escapes_characters_the_stream_cannot_encode(self):
-        primary = io.TextIOWrapper(io.BytesIO(), encoding="ascii")
-        mirror = io.StringIO()
-        output = "/Users/josé/frame.png\nValidated 68\n".encode()
         script = "import sys\nsys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))\n"
-        self.run_command(script, output.hex(), stdout=TeeStdout(primary, mirror))
-        expected = "/Users/jos\\xe9/frame.png\nValidated 68\n"
-        self.assertEqual(primary.buffer.getvalue(), expected.encode())
-        self.assertEqual(mirror.getvalue(), expected)
+        for encoding, output, expected in (
+            ("ascii", "/Users/josé/frame.png\nValidated 68\n", "/Users/jos\\xe9/frame.png\nValidated 68\n"),
+            ("cp932", "/Users/\u301c\U0001f680/frame.png\nValidated 68\n",
+             "/Users/\u301c\\U0001f680/frame.png\nValidated 68\n"),
+        ):
+            with self.subTest(encoding=encoding):
+                primary = io.TextIOWrapper(io.BytesIO(), encoding=encoding)
+                mirror = io.StringIO()
+                self.run_command(script, output.encode().hex(), stdout=TeeStdout(primary, mirror))
+                self.assertEqual(primary.buffer.getvalue(), expected.encode(encoding))
+                self.assertEqual(mirror.getvalue(), expected)
 
     def test_buffer_writes_receive_bytes(self):
         class DecodingBuffer(io.BytesIO):
@@ -1094,6 +1121,33 @@ subprocess.Popen([sys.executable, '-I', '-c', *sys.argv[2:]])
                 pass
             # A raw file returns None when a non-blocking descriptor would block, so nothing was written.
             self.assertFalse(GALLERY["write_binary_stdout"](raw, b"native output"))
+
+    def test_a_raw_stdout_adapter_stops_at_the_first_would_block(self):
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        os.set_blocking(writer, False)
+        attempts = []
+
+        class RawAdapter(io.RawIOBase):
+            def writable(self):
+                return True
+
+            def write(self, data):
+                result = raw.write(data)
+                attempts.append((data[:1], result))
+                if result is None:
+                    # Make room for the next chunk so the test detects accidental retries.
+                    os.read(reader, 65536)
+                return result
+
+        with os.fdopen(writer, "wb", buffering=0) as raw:
+            while raw.write(b"x" * 65536) is not None:
+                pass
+            with io.TextIOWrapper(RawAdapter()) as stdout:
+                chunk_size = GALLERY["NATIVE_STDOUT_CHUNK_SIZE"]
+                script = "import os, sys\nos.write(1, b'A' * int(sys.argv[1]) + b'B')"
+                self.run_command(script, chunk_size, stdout=stdout)
+        self.assertEqual(attempts, [(b"A", None)])
 
     def test_a_failed_read_of_native_output_skips_the_rest(self):
         chunk_size = GALLERY["NATIVE_STDOUT_CHUNK_SIZE"]
@@ -1860,13 +1914,34 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         def expire(signum, frame):
             raise TimeoutError("host deadline elapsed")
 
-        handler = delegate_call(expire)
-        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, handler))
-        closed = io.StringIO()
-        closed.close()
-        stdout = SimpleNamespace(write=delegate_call(closed.write), flush=closed.flush)
-        self.assertIs(stdout.write.__code__, handler.__code__)
-        self.run_render(stdout=stdout, native_output=b"Validated fixture library\n")
+        def delegate_and_clear_arguments(callback):
+            def wrapper(*args):
+                try:
+                    return callback(*args)
+                finally:
+                    del args
+
+            return wrapper
+
+        for decorate in (delegate_call, delegate_and_clear_arguments):
+            with self.subTest(decorator=decorate.__name__), contextlib.ExitStack() as cleanup:
+                handler = decorate(expire)
+                cleanup.callback(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, handler))
+                closed = io.StringIO()
+                closed.close()
+                stdout = SimpleNamespace(write=decorate(closed.write), flush=closed.flush)
+                self.assertIs(stdout.write.__code__, handler.__code__)
+                self.run_render(stdout=stdout, native_output=b"Validated fixture library\n")
+                self.assert_provenance_rebuilt()
+
+    def test_closed_stdout_write_accessor_can_fail_quietly(self):
+        class ClosedStdout(io.TextIOWrapper):
+            @property
+            def write(self):
+                raise BrokenPipeError(errno.EPIPE, "Broken pipe")
+
+        with ClosedStdout(io.BytesIO()) as stdout:
+            self.run_render(stdout=stdout, native_output=b"Validated fixture library\n")
         self.assert_provenance_rebuilt()
 
     def test_stdout_write_deleting_its_arguments_can_fail_quietly(self):
@@ -1935,9 +2010,9 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         original = self.gallery_snapshot()
         main_thread = threading.main_thread().ident
         notice_frames = {"write_render_stdout", "wait_for_render_lock"}
-        try_stdout_call = GALLERY["try_stdout_call"]
-        source, first_line = inspect.getsourcelines(try_stdout_call)
-        stream_write_line = first_line + next(number for number, line in enumerate(source) if "getattr(stream" in line)
+        try_forwarding_call = GALLERY["try_forwarding_call"]
+        source, first_line = inspect.getsourcelines(try_forwarding_call)
+        stream_write_line = first_line + next(number for number, line in enumerate(source) if "operation(*args)" in line)
         # The handler runs in the frame whose write blocked: render's own, or a Python wrapper's.
         for exception_type, wrapped in itertools.product((TimeoutError, ValueError), (False, True)):
             with self.subTest(exception=exception_type.__name__, wrapped=wrapped), contextlib.ExitStack() as cleanup:
@@ -1956,7 +2031,7 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                         return False
                     if wrapped:
                         return frame.f_code is DelegatingStdout.write.__code__
-                    return frame.f_code is try_stdout_call.__code__ and frame.f_lineno == stream_write_line
+                    return frame.f_code is try_forwarding_call.__code__ and frame.f_lineno == stream_write_line
 
                 def expire_during_notice():
                     # A signal that arrives just before the write blocks does not interrupt it, so repeat
@@ -2001,6 +2076,69 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 self.assertTrue(at_notice_write, stack)
                 self.assertEqual(attempts, [nonblocking, fcntl.LOCK_UN, nonblocking])
                 self.native.assert_called()
+                self.assertEqual(self.gallery_snapshot(), original)
+                self.assertFalse(self.temporary_outputs())
+                self.assertEqual(list((self.root / ".cache/gallery").iterdir()), [])
+                probe = self.probe_lock()
+                self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    def test_host_deadline_during_signal_lookup_cancels_publication(self):
+        original = self.gallery_snapshot()
+        getsignal = signal.getsignal
+        interrupted = False
+
+        def expire(signum, frame):
+            raise TimeoutError("host deadline elapsed")
+
+        def interrupt_lookup(signum):
+            nonlocal interrupted
+            if not interrupted:
+                interrupted = True
+                signal.raise_signal(signal.SIGALRM)
+            return getsignal(signum)
+
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expire))
+        with mock.patch.object(signal, "getsignal", interrupt_lookup):
+            with self.assertRaisesRegex(TimeoutError, "host deadline elapsed"):
+                self.run_render()
+        self.assertTrue(interrupted)
+        self.native.assert_not_called()
+        self.assertEqual(self.gallery_snapshot(), original)
+        self.assertFalse(self.temporary_outputs())
+        self.assertEqual(list((self.root / ".cache/gallery").iterdir()), [])
+        probe = self.probe_lock()
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    def test_host_deadline_in_stdout_generator_cancels_publication(self):
+        original = self.gallery_snapshot()
+        native_output = "Validated fixture library\n"
+
+        def expire(signum, frame):
+            raise TimeoutError("host deadline elapsed")
+
+        def forward(text):
+            signal.raise_signal(signal.SIGALRM)
+            yield text
+
+        class GeneratorStdout(io.StringIO):
+            def write(self, text):
+                if text == native_output:
+                    try:
+                        text = next(forward(text))
+                    except TimeoutError as error:
+                        if convert_error:
+                            raise OSError("stream write failed") from error
+                        raise
+                return super().write(text)
+
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expire))
+        for convert_error, exception, message in (
+            (False, TimeoutError, "host deadline elapsed"),
+            (True, OSError, "stream write failed"),
+        ):
+            with self.subTest(convert_error=convert_error):
+                with self.assertRaisesRegex(exception, message):
+                    self.run_render(stdout=GeneratorStdout(), native_output=native_output.encode())
                 self.assertEqual(self.gallery_snapshot(), original)
                 self.assertFalse(self.temporary_outputs())
                 self.assertEqual(list((self.root / ".cache/gallery").iterdir()), [])
@@ -2057,6 +2195,9 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 del signum, frame
                 raise TimeoutError("host deadline elapsed")
 
+        class CachedCallableDeadline:
+            __call__ = functools.lru_cache()(DeadlineWithoutArguments.__call__)
+
         for label, handler in (
             ("decorator", delegate_call(expire)),
             ("partial", functools.partial(expire_with_prefix, "host deadline elapsed")),
@@ -2068,6 +2209,7 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
             ("caller frame", expire_from_caller),
             ("one-shot", expire_once),
             ("callable without arguments", DeadlineWithoutArguments()),
+            ("cached callable without arguments", CachedCallableDeadline()),
             ("lru_cache without arguments", functools.lru_cache()(expire_without_arguments)),
         ):
             with self.subTest(handler=label), contextlib.ExitStack() as cleanup:

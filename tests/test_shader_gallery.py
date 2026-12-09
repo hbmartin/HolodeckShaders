@@ -26,6 +26,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+import warnings
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1149,6 +1150,27 @@ subprocess.Popen([sys.executable, '-I', '-c', *sys.argv[2:]])
                 self.run_command(script, chunk_size, stdout=stdout)
         self.assertEqual(attempts, [(b"A", None)])
 
+    def test_binary_forwarding_reads_only_real_types(self):
+        class MockCount(io.BytesIO):
+            def write(self, data):
+                io.BytesIO.write(self, data)
+                # A test double can claim to be an int.
+                return mock.Mock(spec=int)
+
+        class DisguisedBuffer(io.BytesIO):
+            @property
+            def __class__(self):
+                raise RuntimeError("stream type is unavailable")
+
+            def write(self, data):
+                io.BytesIO.write(self, data)
+
+        for buffer_type in (MockCount, DisguisedBuffer):
+            with self.subTest(buffer=buffer_type.__name__):
+                buffer = buffer_type()
+                self.assertTrue(GALLERY["write_binary_stdout"](buffer, b"native output"))
+                self.assertEqual(buffer.getvalue(), b"native output")
+
     def test_a_failed_read_of_native_output_skips_the_rest(self):
         chunk_size = GALLERY["NATIVE_STDOUT_CHUNK_SIZE"]
         script = "import sys\nsys.stdout.buffer.write(b'A' * int(sys.argv[1]) + b'B' * int(sys.argv[1]))"
@@ -2150,6 +2172,8 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         nonblocking = fcntl.LOCK_EX | fcntl.LOCK_NB
         original = self.gallery_snapshot()
         notice = self.WAIT_NOTICE
+        # Render always propagates TimeoutError. A ValueError propagates only when render finds its handler.
+        exception_type = TimeoutError
 
         class SignalOnWait(io.StringIO):
             def write(self, text):
@@ -2158,7 +2182,7 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                 return super().write(text)
 
         def expire(signum, frame, *, reason="host deadline elapsed"):
-            raise TimeoutError(reason)
+            raise exception_type(reason)
 
         def expire_with_prefix(reason, *args, log=False):
             expire(*args, reason=reason)
@@ -2171,34 +2195,55 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         # A handler can delete, convert, or replace its arguments before it raises.
         def expire_without_arguments(signum, frame):
             del signum, frame
-            raise TimeoutError("host deadline elapsed")
+            raise exception_type("host deadline elapsed")
 
         def expire_without_varargs(*args):
             del args
-            raise TimeoutError("host deadline elapsed")
+            raise exception_type("host deadline elapsed")
 
         def expire_with_enum(signum, frame):
             signum = signal.Signals(signum)
-            raise TimeoutError("host deadline elapsed")
+            raise exception_type("host deadline elapsed")
+
+        class HostSignal(int):
+            pass
+
+        HostSignals = enum.IntEnum("HostSignals", {"DEADLINE": int(signal.SIGALRM)})
+
+        def expire_with_int_subclass(signum, frame):
+            signum = HostSignal(signum)
+            raise exception_type("host deadline elapsed")
+
+        def expire_with_host_enum(signum, frame):
+            signum = HostSignals(signum)
+            raise exception_type("host deadline elapsed")
 
         def expire_from_caller(signum, frame):
             frame = frame.f_back
-            raise TimeoutError("host deadline elapsed")
+            raise exception_type("host deadline elapsed")
 
         def expire_once(signum, frame):
             del signum, frame
             signal.signal(signal.SIGALRM, signal.SIG_IGN)
-            raise TimeoutError("host deadline elapsed")
+            raise exception_type("host deadline elapsed")
 
         class DeadlineWithoutArguments:
             def __call__(self, signum, frame):
                 del signum, frame
-                raise TimeoutError("host deadline elapsed")
+                raise exception_type("host deadline elapsed")
 
         class CachedCallableDeadline:
             __call__ = functools.lru_cache()(DeadlineWithoutArguments.__call__)
 
-        for label, handler in (
+        def expire_with_stored_reason(reason, *args):
+            # From Python 3.14, args starts with the instance that the partial binds to.
+            del args
+            raise exception_type(reason)
+
+        class PartialDeadline:
+            __call__ = functools.partial(expire_with_stored_reason, "host deadline elapsed")
+
+        handlers = [
             ("decorator", delegate_call(expire)),
             ("partial", functools.partial(expire_with_prefix, "host deadline elapsed")),
             ("staticmethod", Deadline()),
@@ -2206,13 +2251,20 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
             ("deleted arguments", expire_without_arguments),
             ("deleted varargs", expire_without_varargs),
             ("enum", expire_with_enum),
+            ("int subclass", expire_with_int_subclass),
+            ("host enum", expire_with_host_enum),
             ("caller frame", expire_from_caller),
             ("one-shot", expire_once),
             ("callable without arguments", DeadlineWithoutArguments()),
             ("cached callable without arguments", CachedCallableDeadline()),
             ("lru_cache without arguments", functools.lru_cache()(expire_without_arguments)),
-        ):
-            with self.subTest(handler=label), contextlib.ExitStack() as cleanup:
+            ("partial call", PartialDeadline()),
+        ]
+        if sys.version_info >= (3, 10):
+            # A staticmethod object is callable, and its function runs without a wrapper frame.
+            handlers.append(("staticmethod object", staticmethod(expire_without_arguments)))
+        for exception_type, (label, handler) in itertools.product((TimeoutError, ValueError), handlers):
+            with self.subTest(exception=exception_type.__name__, handler=label), contextlib.ExitStack() as cleanup:
                 attempts = []
 
                 def flock(descriptor, operation):
@@ -2221,15 +2273,44 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                         raise BlockingIOError(errno.EWOULDBLOCK, "Resource temporarily unavailable")
                     return original_flock(descriptor, operation)
 
+                # Python 3.13 warns that a partial class attribute will bind as a method.
+                cleanup.enter_context(warnings.catch_warnings())
+                warnings.simplefilter("ignore", FutureWarning)
                 cleanup.callback(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, handler))
                 cleanup.enter_context(mock.patch.object(fcntl, "flock", flock))
-                with self.assertRaisesRegex(TimeoutError, "host deadline elapsed"):
+                with self.assertRaisesRegex(exception_type, "host deadline elapsed"):
                     self.run_render(stdout=SignalOnWait())
 
                 self.assertEqual(attempts, [nonblocking, fcntl.LOCK_UN, nonblocking])
                 self.native.assert_called()
                 self.assertEqual(self.gallery_snapshot(), original)
                 self.assertFalse(self.temporary_outputs())
+
+    def test_handler_lookup_finds_receivers_after_partial_arguments(self):
+        def expire(*args):
+            raise TimeoutError("host deadline elapsed")
+
+        class PartialDeadline:
+            __call__ = functools.partial(expire, "reason")
+
+        handler = PartialDeadline()
+        expected = [(0, "reason", True)]
+        if sys.version_info >= (3, 14):
+            # A partial binds as a method, after its stored arguments.
+            expected.append((1, handler, False))
+        [(function, bindings)] = GALLERY["callable_functions"]([handler])
+        self.assertIs(function, expire)
+        self.assertCountEqual(bindings, expected)
+
+        if hasattr(functools, "Placeholder"):
+            class PlaceholderDeadline:
+                __call__ = functools.partial(expire, functools.Placeholder, "reason")
+
+            handler = PlaceholderDeadline()
+            [(function, bindings)] = GALLERY["callable_functions"]([handler])
+            self.assertIs(function, expire)
+            # The instance fills the placeholder.
+            self.assertCountEqual(bindings, [(0, handler, False), (1, "reason", True)])
 
     def test_stdout_wrapper_converting_a_host_deadline_cancels_publication(self):
         original_flock = fcntl.flock
@@ -2288,6 +2369,96 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
             # A stdout error raised while the host handles its deadline carries that deadline as its context.
             self.run_render(stdout=closed, native_output=b"Validated fixture library\n")
         self.assert_provenance_rebuilt()
+
+    def test_a_host_deadline_raised_again_during_render_cancels_publication(self):
+        original = self.gallery_snapshot()
+
+        class SignalOnWrite(io.StringIO):
+            def write(self, text):
+                signal.raise_signal(signal.SIGALRM)
+                return super().write(text)
+
+        for exception_type in (TimeoutError, ValueError):
+            with self.subTest(exception=exception_type.__name__), contextlib.ExitStack() as cleanup:
+                # A host can raise one preallocated exception for every deadline.
+                deadline = exception_type("host deadline elapsed")
+
+                def expire(signum, frame, deadline=deadline):
+                    raise deadline
+
+                cleanup.callback(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expire))
+                try:
+                    signal.raise_signal(signal.SIGALRM)
+                except exception_type:
+                    # Render runs while the host handles the first deadline, and the same exception arrives again.
+                    with self.assertRaises(exception_type) as raised:
+                        self.run_render(stdout=SignalOnWrite())
+                self.assertIs(raised.exception, deadline)
+                self.native.assert_not_called()
+                self.assertEqual(self.gallery_snapshot(), original)
+                self.assertFalse(self.temporary_outputs())
+
+    def test_a_handler_sharing_a_stdout_dispatcher_cancels_publication(self):
+        original = self.gallery_snapshot()
+
+        def dispatch(callback, *args):
+            try:
+                return callback(*args)
+            finally:
+                del args
+
+        def expire(*args):
+            del args
+            raise exception_type("host deadline elapsed")
+
+        stream = io.StringIO()
+
+        def emit(text):
+            signal.raise_signal(signal.SIGALRM)
+            return stream.write(text)
+
+        # The handler's dispatch frame runs the same code as the stdout write, with a different callback.
+        stdout = SimpleNamespace(write=functools.partial(dispatch, emit), flush=stream.flush)
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, functools.partial(dispatch, expire)))
+        for exception_type in (TimeoutError, ValueError):
+            with self.subTest(exception=exception_type.__name__):
+                with self.assertRaisesRegex(exception_type, "host deadline elapsed"):
+                    self.run_render(stdout=stdout)
+                self.native.assert_not_called()
+                self.assertEqual(self.gallery_snapshot(), original)
+                self.assertFalse(self.temporary_outputs())
+
+    def test_a_stdout_dispatcher_shared_with_a_handler_can_fail_quietly(self):
+        def dispatch(callback, *args):
+            try:
+                return callback(*args)
+            finally:
+                del args
+
+        def expire(*args):
+            del args
+            raise TimeoutError("host deadline elapsed")
+
+        closed = io.StringIO()
+        closed.close()
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, functools.partial(dispatch, expire)))
+        stdout = SimpleNamespace(write=functools.partial(dispatch, closed.write), flush=closed.flush)
+        self.run_render(stdout=stdout, native_output=b"Validated fixture library\n")
+        self.assert_provenance_rebuilt()
+
+    def test_a_stdout_timeout_cancels_render(self):
+        # Render cannot tell a stdout timeout from a host deadline that it does not trace to a handler.
+        original = self.gallery_snapshot()
+
+        class TimingOutStdout(io.StringIO):
+            def write(self, text):
+                raise TimeoutError("stdout write timed out")
+
+        with self.assertRaisesRegex(TimeoutError, "stdout write timed out"):
+            self.run_render(stdout=TimingOutStdout())
+        self.native.assert_not_called()
+        self.assertEqual(self.gallery_snapshot(), original)
+        self.assertFalse(self.temporary_outputs())
 
     def test_host_deadline_on_final_status_propagates_after_publication(self):
         class SignalOnFinalStatus(io.StringIO):

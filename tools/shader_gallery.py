@@ -4,6 +4,7 @@ import argparse
 from array import array
 import codecs
 from contextlib import contextmanager, ExitStack, nullcontext, suppress
+import dis
 import errno
 import fcntl
 import hashlib
@@ -57,6 +58,7 @@ DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DUPLICATE_TIMESTAMP = object()
 # Before Python 3.10, socket.timeout is its own OSError subclass, not TimeoutError.
 TIMEOUT_ERRORS = (TimeoutError, socket.timeout)
+RAISE_OPCODE = dis.opmap["RAISE_VARARGS"]
 SHADER_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 KEY_REPR = reprlib.Repr()
 KEY_REPR.maxstring = 120
@@ -488,20 +490,32 @@ def exception_chain(error):
         pending.extend(exception_links(exception))
 
 
+def reraises_older_traceback(traceback):
+    """Whether a traceback entry raised an exception that already carried a traceback."""
+    if traceback.tb_next is None:
+        return False
+    code = traceback.tb_frame.f_code.co_code
+    lasti = traceback.tb_lasti
+    return 0 <= lasti < len(code) and code[lasti] == RAISE_OPCODE
+
+
 def forwarding_traceback_frames(traceback, earlier_traceback, call, wrapper_frames):
     resumable = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
     frames = set()
+    called = False
     while traceback is not None and traceback is not earlier_traceback:
         frame = traceback.tb_frame
         caller = frame
-        while caller is not call and caller.f_back is not None:
+        # A generator's frame has no reliable caller once it yields or exits. Python 3.12 can
+        # still report the frame that last resumed it, so the walk stops at the generator.
+        while caller is not call and not caller.f_code.co_flags & resumable and caller.f_back is not None:
             caller = caller.f_back
-        if caller is call:
+        if caller is call or (caller.f_code.co_flags & resumable and (called or frame in wrapper_frames)):
+            # A connected traceback can reach a generator's frame through a call
+            # or share it with a wrapper's traceback.
             frames.add(frame)
-        elif caller.f_code.co_flags & resumable and (frames or frame in wrapper_frames):
-            # An exited or suspended generator loses its caller link. A connected traceback
-            # can reach its frame directly or share it with a wrapper's traceback.
-            frames.add(frame)
+            # A re-raise appends the exception's older traceback, which no call in this one reaches.
+            called = not reraises_older_traceback(traceback)
         elif frames:
             # Re-raising a saved exception can append an older call or another thread's traceback.
             break
@@ -531,10 +545,13 @@ def timeout_raised_during(error, earlier_exceptions):
         seen[identity] = (exception, frames)
         if issubclass(type(exception), TIMEOUT_ERRORS) and (frames or (traceback is None and earlier is None)):
             return True
-        pending.extend(
-            (linked, frames)
-            for linked in exception_links(exception) if linked is not None
-        )
+        context, cause = exception_links(exception)
+        # A generator reuses its frame on every resume. Only the exception it was handling when it
+        # raised this one is known to come from the same activation, so only the context shares frames.
+        if cause is not None and cause is not context:
+            pending.append((cause, no_frames))
+        if context is not None:
+            pending.append((context, frames))
     return False
 
 

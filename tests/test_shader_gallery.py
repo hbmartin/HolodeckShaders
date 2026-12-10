@@ -1,3 +1,4 @@
+import asyncio
 import contextlib
 import enum
 import errno
@@ -1386,8 +1387,6 @@ subprocess.Popen([sys.executable, '-I', '-c', *sys.argv[2:]])
             GALLERY["try_forwarding_call"](raise_earlier_again)
 
     def test_wrapping_a_timeout_in_a_worker_generator_keeps_it_best_effort(self):
-        failures = []
-
         def forward():
             try:
                 raise TimeoutError("worker deadline")
@@ -1395,21 +1394,75 @@ subprocess.Popen([sys.executable, '-I', '-c', *sys.argv[2:]])
                 raise BrokenPipeError("worker couldn't forward output") from error
             yield
 
-        def worker():
+        def worker(failures):
             try:
                 next(forward())
             except BrokenPipeError as error:
                 failures.append(error)
 
-        thread = threading.Thread(target=worker)
+        def collector(failures):
+            # A generator that catches the failure heads its traceback, with no caller link.
+            try:
+                next(forward())
+            except BrokenPipeError as error:
+                failures.append(error)
+            yield
+
+        for name, target in (("function", worker), ("generator", lambda failures: next(collector(failures)))):
+            with self.subTest(catcher=name):
+                failures = []
+                thread = threading.Thread(target=target, args=(failures,))
+                thread.start()
+                thread.join()
+                failure, = failures
+
+                def write():
+                    raise failure
+
+                self.assertEqual(GALLERY["try_forwarding_call"](write), (False, None))
+
+    def test_wrapping_a_timeout_in_a_worker_coroutine_keeps_it_best_effort(self):
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever)
         thread.start()
-        thread.join()
-        failure, = failures
+
+        def stop_loop():
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join()
+            loop.close()
+
+        self.addCleanup(stop_loop)
+
+        async def send():
+            try:
+                raise TimeoutError("worker deadline")
+            except TimeoutError as error:
+                raise BrokenPipeError("worker couldn't forward output") from error
 
         def write():
-            raise failure
+            # The future raises the worker's failure again in this thread.
+            return asyncio.run_coroutine_threadsafe(send(), loop).result()
 
         self.assertEqual(GALLERY["try_forwarding_call"](write), (False, None))
+
+    def test_a_timeout_a_generator_kept_from_an_earlier_write_is_best_effort(self):
+        def writer():
+            # A generator reuses one frame for every write, so the saved timeout shares it.
+            last = None
+            while True:
+                yield
+                if last is None:
+                    try:
+                        raise TimeoutError("earlier deadline")
+                    except TimeoutError as error:
+                        last = error
+                    continue
+                raise BrokenPipeError("stdout is closed") from last
+
+        stream = writer()
+        next(stream)
+        self.assertEqual(GALLERY["try_forwarding_call"](stream.send, "first"), (True, None))
+        self.assertEqual(GALLERY["try_forwarding_call"](stream.send, "second"), (False, None))
 
     def test_a_successful_forwarding_call_without_an_active_exception_skips_chain_inspection(self):
         forwarding_globals = GALLERY["try_forwarding_call"].__globals__
@@ -2562,6 +2615,49 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
             failure = error
         self.run_render(stdout=FailingStdout(failure), native_output=b"Validated fixture library\n")
         self.assert_provenance_rebuilt()
+
+    def test_a_timeout_a_stdout_generator_kept_from_an_earlier_write_does_not_cancel(self):
+        native_output = "Validated fixture library\n"
+        timeouts = []
+
+        def expire(signum, frame):
+            raise TimeoutError("host deadline elapsed")
+
+        def forward(stream):
+            # One generator frame serves every write, including the one that caught the deadline.
+            last = None
+            written = None
+            while True:
+                text = yield written
+                if last is None:
+                    try:
+                        signal.raise_signal(signal.SIGALRM)
+                    except TimeoutError as error:
+                        # Retry the write, but remember why it first failed.
+                        timeouts.append(error)
+                        last = error
+                if text == native_output:
+                    raise BrokenPipeError("stdout is closed") from last
+                written = io.StringIO.write(stream, text)
+
+        class GeneratorStdout(io.StringIO):
+            def __init__(self):
+                super().__init__()
+                self.writer = forward(self)
+                next(self.writer)
+
+            def write(self, text):
+                try:
+                    return self.writer.send(text)
+                except StopIteration:
+                    raise ValueError("I/O operation on closed file") from None
+
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expire))
+        stdout = GeneratorStdout()
+        self.run_render(stdout=stdout, native_output=native_output.encode())
+        self.assert_provenance_rebuilt()
+        self.assertEqual(len(timeouts), 1)
+        self.assertTrue(stdout.getvalue().startswith("Using Holodeck shader tool:"))
 
     def test_a_stdout_without_flush_still_receives_output(self):
         writes = []

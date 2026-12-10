@@ -1226,9 +1226,11 @@ subprocess.Popen([sys.executable, '-I', '-c', *sys.argv[2:]])
                 return mock.Mock(spec=int)
 
         class DisguisedBuffer(io.BytesIO):
+            type_error = RuntimeError("stream type is unavailable")
+
             @property
             def __class__(self):
-                raise RuntimeError("stream type is unavailable")
+                raise self.type_error
 
             def write(self, data):
                 io.BytesIO.write(self, data)
@@ -1239,10 +1241,46 @@ subprocess.Popen([sys.executable, '-I', '-c', *sys.argv[2:]])
                 self.assertTrue(GALLERY["write_binary_stdout"](buffer, b"native output"))
                 self.assertEqual(buffer.getvalue(), b"native output")
 
-        # Behind a weak reference proxy, the type check reaches the target. When it fails, forwarding stops.
-        buffer = DisguisedBuffer()
-        self.assertFalse(GALLERY["write_binary_stdout"](weakref.proxy(buffer), b"native output"))
-        self.assertEqual(buffer.getvalue(), b"native output")
+        # Behind a weak reference proxy, the type check reaches the target. An ordinary failed lookup stops
+        # forwarding. Any other exception propagates, as it does from a write.
+        for type_error, stops in ((TypeError("stream type is unavailable"), True), (DisguisedBuffer.type_error, False)):
+            with self.subTest(proxied=type(type_error).__name__):
+                buffer = DisguisedBuffer()
+                buffer.type_error = type_error
+                if stops:
+                    self.assertFalse(GALLERY["write_binary_stdout"](weakref.proxy(buffer), b"native output"))
+                else:
+                    with self.assertRaises(RuntimeError):
+                        GALLERY["write_binary_stdout"](weakref.proxy(buffer), b"native output")
+                self.assertEqual(buffer.getvalue(), b"native output")
+
+    def test_a_signal_handler_during_the_proxy_type_check(self):
+        class SignalingBuffer(io.BytesIO):
+            @property
+            def __class__(self):
+                signal.raise_signal(signal.SIGALRM)
+                return io.BytesIO
+
+            def write(self, data):
+                io.BytesIO.write(self, data)
+
+        for error, propagates in (
+            (TimeoutError("host deadline elapsed"), True),
+            (RuntimeError("host handler failed"), True),
+            (OSError("output interrupted"), False),
+        ):
+            with self.subTest(error=type(error).__name__), contextlib.ExitStack() as cleanup:
+                def handler(signum, frame, error=error):
+                    raise error
+
+                cleanup.callback(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, handler))
+                buffer = SignalingBuffer()
+                if propagates:
+                    with self.assertRaises(type(error)):
+                        GALLERY["write_binary_stdout"](weakref.proxy(buffer), b"native output")
+                else:
+                    self.assertFalse(GALLERY["write_binary_stdout"](weakref.proxy(buffer), b"native output"))
+                self.assertEqual(buffer.getvalue(), b"native output")
 
     def test_text_forwarding_checks_the_real_stream_type(self):
         script = "import sys\nsys.stdout.buffer.write(b'Validated\\xff\\n')\n"
@@ -1311,6 +1349,51 @@ subprocess.Popen([sys.executable, '-I', '-c', *sys.argv[2:]])
         with self.assertRaises(OSError) as raised:
             GALLERY["try_forwarding_call"](write)
         self.assertIs(raised.exception, error)
+
+    def test_a_socket_timeout_propagates_directly_or_wrapped(self):
+        # Before Python 3.10, socket.timeout is an OSError subclass but not a TimeoutError.
+        def time_out():
+            raise socket.timeout("stdout write timed out")
+
+        def wrap_timeout():
+            try:
+                time_out()
+            except socket.timeout as error:
+                raise BrokenPipeError("stream write failed") from error
+
+        for write, expected in ((time_out, socket.timeout), (wrap_timeout, BrokenPipeError)):
+            with self.subTest(write=write.__name__), self.assertRaises(expected):
+                GALLERY["try_forwarding_call"](write)
+
+    def test_only_a_timeout_raised_during_the_call_propagates(self):
+        try:
+            raise TimeoutError("earlier deadline")
+        except TimeoutError as error:
+            earlier = error
+
+        def chain_earlier():
+            # A stream can remember why it first failed and chain that onto each later failure.
+            raise BrokenPipeError("stdout is closed") from earlier
+
+        def raise_earlier_again():
+            try:
+                raise earlier
+            except TimeoutError as error:
+                raise BrokenPipeError("stdout is closed") from error
+
+        self.assertEqual(GALLERY["try_forwarding_call"](chain_earlier), (False, None))
+        with self.assertRaises(BrokenPipeError):
+            GALLERY["try_forwarding_call"](raise_earlier_again)
+
+    def test_a_successful_forwarding_call_does_not_inspect_the_callers_exceptions(self):
+        forwarding_globals = GALLERY["try_forwarding_call"].__globals__
+        inspected = mock.Mock(wraps=forwarding_globals["exception_chain"])
+        with mock.patch.dict(forwarding_globals, exception_chain=inspected):
+            try:
+                raise TimeoutError("host deadline elapsed")
+            except TimeoutError:
+                self.assertEqual(GALLERY["try_forwarding_call"](len, "status"), (True, 6))
+        inspected.assert_not_called()
 
     def test_text_forwarding_decodes_across_chunks_and_at_eof(self):
         chunk_size = GALLERY["NATIVE_STDOUT_CHUNK_SIZE"]
@@ -2363,13 +2446,41 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
     def test_a_stdout_timeout_cancels_render(self):
         original = self.gallery_snapshot()
 
-        class TimingOutStdout(io.StringIO):
-            def write(self, text):
-                raise TimeoutError("stdout write timed out")
+        # Before Python 3.10, socket.timeout is an OSError subclass but not a TimeoutError.
+        for timeout in (TimeoutError, socket.timeout):
+            with self.subTest(timeout=timeout):
+                class TimingOutStdout(io.StringIO):
+                    def write(self, text):
+                        raise timeout("stdout write timed out")
 
-        with self.assertRaisesRegex(TimeoutError, "stdout write timed out"):
-            self.run_render(stdout=TimingOutStdout())
-        self.assert_cancelled_before_native(original)
+                with self.assertRaisesRegex(timeout, "stdout write timed out"):
+                    self.run_render(stdout=TimingOutStdout())
+                self.assert_cancelled_before_native(original)
+
+    def test_a_timeout_a_stream_kept_from_an_earlier_failure_does_not_cancel(self):
+        class FailingStdout(io.StringIO):
+            def __init__(self, failure):
+                super().__init__()
+                self.failure = failure
+
+            def write(self, text):
+                raise BrokenPipeError("stdout is closed") from self.failure
+
+        try:
+            raise TimeoutError("earlier deadline")
+        except TimeoutError as error:
+            failure = error
+        self.run_render(stdout=FailingStdout(failure), native_output=b"Validated fixture library\n")
+        self.assert_provenance_rebuilt()
+
+    def test_a_stdout_without_flush_still_receives_output(self):
+        writes = []
+        self.run_render(stdout=SimpleNamespace(write=writes.append), native_output=b"Validated fixture library\n")
+        self.assert_provenance_rebuilt()
+        output = "".join(writes)
+        self.assertIn("Using Holodeck shader tool:", output)
+        self.assertIn("Validated fixture library\n", output)
+        self.assertIn("Rendered ", output)
 
     def test_a_timeout_during_stdout_flush_cancels_before_native_work(self):
         original = self.gallery_snapshot()

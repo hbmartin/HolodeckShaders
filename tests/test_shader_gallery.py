@@ -1385,15 +1385,52 @@ subprocess.Popen([sys.executable, '-I', '-c', *sys.argv[2:]])
         with self.assertRaises(BrokenPipeError):
             GALLERY["try_forwarding_call"](raise_earlier_again)
 
-    def test_a_successful_forwarding_call_does_not_inspect_the_callers_exceptions(self):
+    def test_wrapping_a_timeout_in_a_worker_generator_keeps_it_best_effort(self):
+        failures = []
+
+        def forward():
+            try:
+                raise TimeoutError("worker deadline")
+            except TimeoutError as error:
+                raise BrokenPipeError("worker couldn't forward output") from error
+            yield
+
+        def worker():
+            try:
+                next(forward())
+            except BrokenPipeError as error:
+                failures.append(error)
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+        failure, = failures
+
+        def write():
+            raise failure
+
+        self.assertEqual(GALLERY["try_forwarding_call"](write), (False, None))
+
+    def test_a_successful_forwarding_call_without_an_active_exception_skips_chain_inspection(self):
         forwarding_globals = GALLERY["try_forwarding_call"].__globals__
         inspected = mock.Mock(wraps=forwarding_globals["exception_chain"])
         with mock.patch.dict(forwarding_globals, exception_chain=inspected):
-            try:
-                raise TimeoutError("host deadline elapsed")
-            except TimeoutError:
-                self.assertEqual(GALLERY["try_forwarding_call"](len, "status"), (True, 6))
+            self.assertEqual(GALLERY["try_forwarding_call"](len, "status"), (True, 6))
         inspected.assert_not_called()
+
+    def test_an_active_error_can_acquire_a_new_unraised_timeout(self):
+        failure = BrokenPipeError("stdout is closed")
+
+        def write():
+            raise failure from TimeoutError("new cause")
+
+        try:
+            raise failure from TimeoutError("earlier cause")
+        except BrokenPipeError:
+            with self.assertRaises(BrokenPipeError) as caught:
+                GALLERY["try_forwarding_call"](write)
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(str(caught.exception.__cause__), "new cause")
 
     def test_text_forwarding_decodes_across_chunks_and_at_eof(self):
         chunk_size = GALLERY["NATIVE_STDOUT_CHUNK_SIZE"]
@@ -2265,33 +2302,77 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
             raise TimeoutError("host deadline elapsed")
 
         def forward(text):
-            signal.raise_signal(signal.SIGALRM)
+            try:
+                signal.raise_signal(signal.SIGALRM)
+            except TimeoutError as error:
+                if conversion == "generator":
+                    raise OSError("stream write failed") from error
+                raise
             yield text
+
+        @contextlib.contextmanager
+        def convert_deadline():
+            try:
+                yield
+            except TimeoutError as error:
+                raise OSError("stream write failed") from error
 
         class GeneratorStdout(io.StringIO):
             def write(self, text):
-                if text == native_output:
-                    try:
+                if text != native_output:
+                    return super().write(text)
+                try:
+                    if conversion == "context manager":
+                        with convert_deadline():
+                            signal.raise_signal(signal.SIGALRM)
+                    else:
                         text = next(forward(text))
-                    except TimeoutError as error:
-                        if convert_error:
-                            raise OSError("stream write failed") from error
-                        raise
+                except TimeoutError as error:
+                    if conversion == "writer":
+                        raise OSError("stream write failed") from error
+                    raise
                 return super().write(text)
 
         self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expire))
-        for convert_error, exception, message in (
-            (False, TimeoutError, "host deadline elapsed"),
-            (True, OSError, "stream write failed"),
+        for conversion, exception, message in (
+            (None, TimeoutError, "host deadline elapsed"),
+            ("writer", OSError, "stream write failed"),
+            ("generator", OSError, "stream write failed"),
+            ("context manager", OSError, "stream write failed"),
         ):
-            with self.subTest(convert_error=convert_error):
-                with self.assertRaisesRegex(exception, message):
+            with self.subTest(conversion=conversion):
+                self.reset_render_outputs()
+                with self.assertRaisesRegex(exception, message) as caught:
                     self.run_render(stdout=GeneratorStdout(), native_output=native_output.encode())
+                if conversion is not None:
+                    self.assertIsInstance(caught.exception.__cause__, TimeoutError)
                 self.assertEqual(self.gallery_snapshot(), original)
                 self.assertFalse(self.temporary_outputs())
                 self.assertEqual(list((self.root / ".cache/gallery").iterdir()), [])
                 probe = self.probe_lock()
                 self.assertEqual(probe.returncode, 0, probe.stderr)
+
+    def test_a_timeout_from_a_detached_generator_without_a_traceback_link_is_best_effort(self):
+        native_output = "Validated fixture library\n"
+
+        def expire(signum, frame):
+            raise TimeoutError("host deadline elapsed")
+
+        def capture_deadline():
+            try:
+                signal.raise_signal(signal.SIGALRM)
+            except TimeoutError as error:
+                yield error
+
+        class GeneratorStdout(io.StringIO):
+            def write(self, text):
+                if text == native_output:
+                    raise BrokenPipeError("stream write failed") from next(capture_deadline())
+                return super().write(text)
+
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expire))
+        self.run_render(stdout=GeneratorStdout(), native_output=native_output.encode())
+        self.assert_provenance_rebuilt()
 
     def test_deadline_installed_during_stdout_write_cancels_before_native_work(self):
         original = self.gallery_snapshot()
@@ -2393,6 +2474,15 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
             self.run_render(stdout=closed, native_output=b"Validated fixture library\n")
         self.assert_provenance_rebuilt()
 
+    def test_a_callers_unraised_timeout_does_not_cancel_on_a_stdout_failure(self):
+        closed = io.StringIO()
+        closed.close()
+        try:
+            raise RuntimeError("earlier error") from TimeoutError("earlier deadline")
+        except RuntimeError:
+            self.run_render(stdout=closed, native_output=b"Validated fixture library\n")
+        self.assert_provenance_rebuilt()
+
     def test_a_host_deadline_raised_again_during_render_cancels_publication(self):
         original = self.gallery_snapshot()
         # A host can raise one preallocated exception for every deadline.
@@ -2481,6 +2571,66 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         self.assertIn("Using Holodeck shader tool:", output)
         self.assertIn("Validated fixture library\n", output)
         self.assertIn("Rendered ", output)
+
+    def test_a_stdout_without_write_can_still_publish(self):
+        class NoWriteTextWrapper(io.TextIOWrapper):
+            @property
+            def write(self):
+                raise AttributeError("write is unavailable")
+
+        with NoWriteTextWrapper(io.BytesIO()) as wrapper:
+            for stream in (SimpleNamespace(), wrapper):
+                with self.subTest(stream=type(stream).__name__):
+                    self.reset_render_outputs()
+                    self.run_render(stdout=stream, native_output=b"Validated fixture library\n")
+                    self.assert_provenance_rebuilt()
+
+    def test_a_wrapped_deadline_during_stdout_method_lookup_cancels_render(self):
+        original = self.gallery_snapshot()
+
+        def expire(signum, frame):
+            raise TimeoutError("host deadline elapsed")
+
+        def interrupted_lookup(stream):
+            try:
+                signal.raise_signal(signal.SIGALRM)
+            except TimeoutError as error:
+                raise AttributeError("stream method lookup interrupted") from error
+
+        class WriteLookupStdout(io.StringIO):
+            write = property(interrupted_lookup)
+
+        class FlushLookupStdout(io.StringIO):
+            flush = property(interrupted_lookup)
+
+        class NativeWriteLookupStdout(io.TextIOWrapper):
+            native_started = False
+
+            @property
+            def write(self):
+                if self.native_started:
+                    return interrupted_lookup(self)
+                return super().write
+
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expire))
+        with NativeWriteLookupStdout(io.BytesIO()) as native_stream:
+            def start_native():
+                native_stream.native_started = True
+
+            for stream, commands in ((WriteLookupStdout(), 0), (FlushLookupStdout(), 0), (native_stream, 2)):
+                with self.subTest(stream=type(stream).__name__):
+                    self.reset_render_outputs()
+                    with self.assertRaisesRegex(AttributeError, "stream method lookup interrupted") as caught:
+                        self.run_render(
+                            stdout=stream, during_native=start_native, native_output=b"Validated fixture library\n",
+                        )
+                    self.assertIsInstance(caught.exception.__cause__, TimeoutError)
+                    self.assertEqual(self.native.call_count, commands)
+                    self.assertEqual(self.gallery_snapshot(), original)
+                    self.assertFalse(self.temporary_outputs())
+                    self.assertEqual(list((self.root / ".cache/gallery").iterdir()), [])
+                    probe = self.probe_lock()
+                    self.assertEqual(probe.returncode, 0, probe.stderr)
 
     def test_a_timeout_during_stdout_flush_cancels_before_native_work(self):
         original = self.gallery_snapshot()

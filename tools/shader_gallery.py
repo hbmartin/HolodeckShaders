@@ -4,7 +4,6 @@ import argparse
 from array import array
 import codecs
 from contextlib import contextmanager, ExitStack, nullcontext, suppress
-import dis
 import errno
 import fcntl
 import hashlib
@@ -58,7 +57,7 @@ DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DUPLICATE_TIMESTAMP = object()
 # Before Python 3.10, socket.timeout is its own OSError subclass, not TimeoutError.
 TIMEOUT_ERRORS = (TimeoutError, socket.timeout)
-RAISE_OPCODE = dis.opmap["RAISE_VARARGS"]
+RESUMABLE_FRAMES = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
 SHADER_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 KEY_REPR = reprlib.Repr()
 KEY_REPR.maxstring = 120
@@ -490,97 +489,127 @@ def exception_chain(error):
         pending.extend(exception_links(exception))
 
 
-def reraises_older_traceback(traceback):
-    """Whether a traceback entry raised an exception that already carried a traceback."""
-    if traceback.tb_next is None:
-        return False
-    code = traceback.tb_frame.f_code.co_code
-    lasti = traceback.tb_lasti
-    return 0 <= lasti < len(code) and code[lasti] == RAISE_OPCODE
+class ForwardingExceptions:
+    """Observe exception events in this thread for one stdout operation."""
 
+    def __init__(self):
+        self.exceptions = {}
+        self.frames = {}
 
-def forwarding_traceback_frames(traceback, earlier_traceback, call, wrapper_frames):
-    resumable = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
-    frames = set()
-    called = False
-    while traceback is not None and traceback is not earlier_traceback:
-        frame = traceback.tb_frame
-        caller = frame
-        # A generator's frame has no reliable caller once it yields or exits. Python 3.12 can
-        # still report the frame that last resumed it, so the walk stops at the generator.
-        while caller is not call and not caller.f_code.co_flags & resumable and caller.f_back is not None:
-            caller = caller.f_back
-        if caller is call or (caller.f_code.co_flags & resumable and (called or frame in wrapper_frames)):
-            # A connected traceback can reach a generator's frame through a call
-            # or share it with a wrapper's traceback.
-            frames.add(frame)
-            # A re-raise appends the exception's older traceback, which no call in this one reaches.
-            called = not reraises_older_traceback(traceback)
-        elif frames:
-            # Re-raising a saved exception can append an older call or another thread's traceback.
-            break
-        traceback = traceback.tb_next
-    return frames
+    def __enter__(self):
+        self.previous = sys.gettrace()
+        self.callback = self.trace
+        try:
+            sys.settrace(self.callback)
+        except (PermissionError, RuntimeError):
+            # An audit hook can disallow tracing. The operation can still run.
+            self.callback = None
 
+    def __exit__(self, *exc_info):
+        # A stream may have installed its own global hook during the call.
+        try:
+            if self.callback is not None and sys.gettrace() is self.callback:
+                sys.settrace(self.previous)
+        finally:
+            for frame, (_, local, saved_lines) in tuple(self.frames.items()):
+                if frame.f_trace is self.callback:
+                    self.restore_frame(frame, local, saved_lines)
+            self.frames.clear()
+            self.callback = None
 
-def timeout_raised_during(error, earlier_exceptions):
-    """Whether a caught error carries a timeout raised during the call that the error ended."""
-    call = BaseException.__traceback__.__get__(error).tb_frame
-    no_frames = frozenset()
-    pending = [(error, no_frames)]
-    seen = {}
-    while pending:
-        exception, wrapper_frames = pending.pop()
-        identity = id(exception)
-        earlier = earlier_exceptions.get(identity)
-        traceback = BaseException.__traceback__.__get__(exception)
-        frames = forwarding_traceback_frames(traceback, earlier[1] if earlier is not None else None, call, wrapper_frames)
-        # A second wrapper can link more frames in the same exception. Follow its chain again
-        # only when it adds a link, so cycles stop once all reachable frames are found.
-        previous = seen.get(identity)
-        if previous is not None:
-            if frames <= previous[1]:
-                continue
-            frames.update(previous[1])
-        seen[identity] = (exception, frames)
-        if issubclass(type(exception), TIMEOUT_ERRORS) and (frames or (traceback is None and earlier is None)):
-            return True
-        context, cause = exception_links(exception)
-        # A generator reuses its frame on every resume. Only the exception it was handling when it
-        # raised this one is known to come from the same activation, so only the context shares frames.
-        if cause is not None and cause is not context:
-            pending.append((cause, no_frames))
-        if context is not None:
-            pending.append((context, frames))
-    return False
+    @staticmethod
+    def restore_frame(frame, local, saved_lines):
+        frame.f_trace = local
+        if saved_lines is not None:
+            frame.f_trace_lines = saved_lines
+
+    def trace(self, frame, event, arg):
+        if self.callback is None:
+            return self.previous(frame, event, arg) if self.previous is not None else None
+        if event == "call":
+            parent = self.frames.get(frame.f_back)
+            scope = parent[0] if parent is not None else None
+            if frame.f_code.co_flags & RESUMABLE_FRAMES:
+                # Python delivers a call event on every resume of the same frame.
+                scope = object()
+            local = frame.f_trace
+            saved_lines = None
+            if self.previous is not None:
+                replacement = self.previous(frame, event, arg)
+                local = frame.f_trace if replacement is None else replacement
+            if self.previous is None or local is None:
+                saved_lines = frame.f_trace_lines
+                frame.f_trace_lines = False
+            self.frames[frame] = (scope, local, saved_lines)
+            return self.callback
+
+        scope, local, saved_lines = self.frames[frame]
+        if event == "exception":
+            exception = arg[1]
+            # Retain the exception so its identity cannot be reused during the call.
+            self.exceptions.setdefault(id(exception), (exception, set()))[1].add(scope)
+        if self.previous is not None and local is not None:
+            # Let a debugger see its own callback in f_trace and replace it as usual.
+            frame.f_trace = local
+            replacement = local(frame, event, arg)
+            local = frame.f_trace if replacement is None else replacement
+        if event == "return":
+            # A return event also occurs on yield. Leave the suspended frame's own hook in place.
+            del self.frames[frame]
+            self.restore_frame(frame, local, saved_lines)
+            return local
+        self.frames[frame] = (scope, local, saved_lines)
+        return self.callback
+
+    def timeout_raised_during(self, error, earlier_exceptions):
+        wrapper_scopes = set()
+        timeout_scopes = set()
+        for exception in exception_chain(error):
+            identity = id(exception)
+            observation = self.exceptions.get(identity)
+            scopes = observation[1] if observation is not None else ()
+            if issubclass(type(exception), TIMEOUT_ERRORS):
+                if None in scopes or (
+                    identity not in earlier_exceptions and BaseException.__traceback__.__get__(exception) is None
+                ):
+                    return True
+                timeout_scopes.update(scopes)
+            else:
+                wrapper_scopes.update(scopes)
+        # A timeout that stays within a generator can link to a wrapper raised in that resume.
+        # Handing the timeout back as a value, or keeping it for a later resume, leaves it detached.
+        return not wrapper_scopes.isdisjoint(timeout_scopes)
 
 
 def try_forwarding_call(operation, *args, method=None, failures=(OSError, ValueError)):
     """Return the call's success and result, propagating timeouts raised during the call."""
     earlier_exceptions = {}
+    observed = ForwardingExceptions()
+    looking_up_method = method is not None
     try:
         active = sys.exc_info()[1]
         if active is not None:
             # Keep the caller's original chain even if a wrapper reuses an exception and changes its cause.
-            earlier_exceptions = {
-                id(exception): (exception, BaseException.__traceback__.__get__(exception))
-                for exception in exception_chain(active)
-            }
-        if method is not None:
-            try:
+            earlier_exceptions = {id(exception): exception for exception in exception_chain(active)}
+        with observed:
+            if looking_up_method:
                 operation = getattr(operation, method)
-            except AttributeError as error:
-                if timeout_raised_during(error, earlier_exceptions):
-                    raise
-                # A stream without this method cannot receive the output.
-                return False, None
-        return True, operation(*args)
+                looking_up_method = False
+            return True, operation(*args)
     except TIMEOUT_ERRORS:
         raise
     except failures as error:
-        if timeout_raised_during(error, earlier_exceptions):
+        if observed.timeout_raised_during(error, earlier_exceptions):
             raise
         return False, None
+    except AttributeError as error:
+        if not looking_up_method or observed.timeout_raised_during(error, earlier_exceptions):
+            raise
+        # A stream without this method cannot receive the output.
+        return False, None
+    finally:
+        # A saved exception's traceback can retain the forwarding frame.
+        observed.exceptions.clear()
 
 
 def write_render_stdout(text, *, flush=False):

@@ -1485,6 +1485,62 @@ subprocess.Popen([sys.executable, '-I', '-c', *sys.argv[2:]])
         self.assertIs(caught.exception, failure)
         self.assertEqual(str(caught.exception.__cause__), "new cause")
 
+    def test_forwarding_delegates_and_restores_tracing_across_generator_resumes(self):
+        def writer():
+            yield "written"
+            try:
+                raise TimeoutError("deadline")
+            except TimeoutError as error:
+                raise BrokenPipeError("write interrupted") from error
+
+        generator = writer()
+        events = []
+
+        def local_trace(frame, event, arg):
+            self.assertIs(frame.f_trace, local_trace)
+            events.append(event)
+
+        def first_line(frame, event, arg):
+            self.assertIs(frame.f_trace, first_line)
+            events.append(event)
+            return local_trace
+
+        def global_trace(frame, event, arg):
+            if frame.f_code is writer.__code__:
+                events.append(event)
+                return first_line
+
+        forward = GALLERY["try_forwarding_call"]
+        previous = sys.gettrace()
+        try:
+            sys.settrace(global_trace)
+            self.assertEqual(forward(next, generator), (True, "written"))
+            self.assertIs(sys.gettrace(), global_trace)
+            self.assertIs(generator.gi_frame.f_trace, local_trace)
+            with self.assertRaisesRegex(BrokenPipeError, "write interrupted"):
+                forward(next, generator)
+            self.assertIs(sys.gettrace(), global_trace)
+        finally:
+            sys.settrace(previous)
+        self.assertEqual(events.count("call"), 2)
+        self.assertEqual(events.count("exception"), 2)
+        self.assertEqual(events.count("return"), 2)
+
+    def test_forwarding_preserves_a_trace_hook_installed_by_the_operation(self):
+        def replacement(frame, event, arg):
+            return replacement
+
+        def write():
+            sys.settrace(replacement)
+            return "written"
+
+        previous = sys.gettrace()
+        try:
+            self.assertEqual(GALLERY["try_forwarding_call"](write), (True, "written"))
+            self.assertIs(sys.gettrace(), replacement)
+        finally:
+            sys.settrace(previous)
+
     def test_text_forwarding_decodes_across_chunks_and_at_eof(self):
         chunk_size = GALLERY["NATIVE_STDOUT_CHUNK_SIZE"]
         output = b"a" * (chunk_size - 1) + "é".encode() + b"b" * chunk_size + b"\xf0\x9f"
@@ -2358,9 +2414,30 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
             try:
                 signal.raise_signal(signal.SIGALRM)
             except TimeoutError as error:
-                if conversion == "generator":
+                if conversion in ("generator", "reraised"):
                     raise OSError("stream write failed") from error
-                raise
+                if conversion != "after handler":
+                    raise
+                saved = error
+            if conversion == "after handler":
+                raise OSError("stream write failed") from saved
+            yield text
+
+        def reraise(text):
+            try:
+                yield next(forward(text))
+            except OSError as error:
+                raise error
+
+        class WriteError(OSError):
+            def __init__(self):
+                try:
+                    signal.raise_signal(signal.SIGALRM)
+                except TimeoutError as error:
+                    raise OSError("stream write failed") from error
+
+        def raise_class(text):
+            raise WriteError
             yield text
 
         @contextlib.contextmanager
@@ -2379,7 +2456,8 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                         with convert_deadline():
                             signal.raise_signal(signal.SIGALRM)
                     else:
-                        text = next(forward(text))
+                        writer = {"reraised": reraise, "constructor": raise_class}.get(conversion, forward)
+                        text = next(writer(text))
                 except TimeoutError as error:
                     if conversion == "writer":
                         raise OSError("stream write failed") from error
@@ -2391,6 +2469,9 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
             (None, TimeoutError, "host deadline elapsed"),
             ("writer", OSError, "stream write failed"),
             ("generator", OSError, "stream write failed"),
+            ("reraised", OSError, "stream write failed"),
+            ("constructor", OSError, "stream write failed"),
+            ("after handler", OSError, "stream write failed"),
             ("context manager", OSError, "stream write failed"),
         ):
             with self.subTest(conversion=conversion):
@@ -2658,6 +2739,75 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
         self.assert_provenance_rebuilt()
         self.assertEqual(len(timeouts), 1)
         self.assertTrue(stdout.getvalue().startswith("Using Holodeck shader tool:"))
+
+    def test_a_stdout_generator_cannot_reuse_an_earlier_deadline_to_cancel_publication(self):
+        native_output = "Validated fixture library\n"
+        deadline = TimeoutError("host deadline elapsed")
+
+        def expire(signum, frame):
+            raise deadline
+
+        def saved_wrapper():
+            try:
+                try:
+                    signal.raise_signal(signal.SIGALRM)
+                except TimeoutError:
+                    raise BrokenPipeError("stdout is closed")
+            except BrokenPipeError as error:
+                saved = error
+            yield
+            raise saved
+
+        def suspended_handler():
+            try:
+                signal.raise_signal(signal.SIGALRM)
+            except TimeoutError as error:
+                yield
+                raise BrokenPipeError("stdout is closed") from error
+
+        class GeneratorStdout(io.StringIO):
+            def write(self, text):
+                if text.startswith("Using Holodeck shader tool:") or text == native_output:
+                    next(writer)
+                return super().write(text)
+
+        self.addCleanup(signal.signal, signal.SIGALRM, signal.signal(signal.SIGALRM, expire))
+        for resume in (saved_wrapper, suspended_handler):
+            with self.subTest(writer=resume.__name__):
+                self.reset_render_outputs()
+                writer = resume()
+                self.run_render(stdout=GeneratorStdout(), native_output=native_output.encode())
+                self.assert_provenance_rebuilt()
+
+    def test_a_completed_asyncio_task_with_a_worker_timeout_does_not_cancel_publication(self):
+        native_output = "Validated fixture library\n"
+        completed = []
+
+        async def fail():
+            try:
+                raise TimeoutError("worker deadline")
+            except TimeoutError as error:
+                raise BrokenPipeError("worker couldn't forward output") from error
+
+        async def finish_task():
+            task = asyncio.create_task(fail())
+            # Wait for completion without re-raising the worker's exception in Python.
+            await asyncio.wait((task,))
+            completed.append(task)
+
+        thread = threading.Thread(target=lambda: asyncio.run(finish_task()))
+        thread.start()
+        thread.join()
+        task, = completed
+
+        class TaskStdout(io.StringIO):
+            def write(self, text):
+                if text == native_output:
+                    return task.result()
+                return super().write(text)
+
+        self.run_render(stdout=TaskStdout(), native_output=native_output.encode())
+        self.assert_provenance_rebuilt()
 
     def test_a_stdout_without_flush_still_receives_output(self):
         writes = []

@@ -18,6 +18,7 @@ from secrets import token_hex
 import selectors
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -53,6 +54,8 @@ RENDER_LOCK_RESTORE_INSTRUCTIONS = (
 TERMINATION_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DUPLICATE_TIMESTAMP = object()
+# Before Python 3.10, socket.timeout is its own OSError subclass, not TimeoutError.
+TIMEOUT_ERRORS = (TimeoutError, socket.timeout)
 SHADER_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 KEY_REPR = reprlib.Repr()
 KEY_REPR.maxstring = 120
@@ -480,27 +483,42 @@ def exception_chain(error):
         pending.extend((BaseException.__context__.__get__(exception), BaseException.__cause__.__get__(exception)))
 
 
+def timeout_raised_during(error):
+    """Whether a caught error carries a timeout raised during the call that the error ended."""
+    # A caught exception's traceback starts at the frame that caught it.
+    call = BaseException.__traceback__.__get__(error).tb_frame
+    for exception in exception_chain(error):
+        if not issubclass(type(exception), TIMEOUT_ERRORS):
+            continue
+        traceback = BaseException.__traceback__.__get__(exception)
+        if traceback is None:
+            # A timeout that was never raised is new to this call.
+            return True
+        # A timeout raised earlier, such as the caller's exception context or one that a stream kept from
+        # an earlier failure, was last raised outside the call.
+        frame = traceback.tb_frame
+        while frame is not None and frame is not call:
+            frame = frame.f_back
+        if frame is call:
+            return True
+    return False
+
+
 def try_forwarding_call(operation, *args, method=None, failures=(OSError, ValueError)):
-    """Return the call's success and result, propagating direct and wrapped timeouts."""
-    # A write failure can inherit an earlier timeout as its context. Keep the exception and its
-    # traceback so we can distinguish that inherited context from a timeout raised again.
-    earlier_timeouts = {
-        id(exception): (exception, BaseException.__traceback__.__get__(exception))
-        for exception in exception_chain(sys.exc_info()[1])
-        if issubclass(type(exception), TimeoutError)
-    }
+    """Return the call's success and result, propagating timeouts raised during the call."""
     try:
         if method is not None:
-            operation = getattr(operation, method)
+            try:
+                operation = getattr(operation, method)
+            except AttributeError:
+                # A stream without this method cannot receive the output.
+                return False, None
         return True, operation(*args)
-    except TimeoutError:
+    except TIMEOUT_ERRORS:
         raise
     except failures as error:
-        for exception in exception_chain(error):
-            if issubclass(type(exception), TimeoutError):
-                earlier = earlier_timeouts.get(id(exception))
-                if earlier is None or BaseException.__traceback__.__get__(exception) is not earlier[1]:
-                    raise
+        if timeout_raised_during(error):
+            raise
         return False, None
 
 
@@ -537,9 +555,13 @@ def write_binary_stdout(buffer, data):
                 # A raw stream returns None when a non-blocking write would block.
                 return False
             if buffer_type is weakref.ProxyType or buffer_type is weakref.CallableProxyType:
-                # Only standard weak reference proxies need a dynamic check of their target. The target's
-                # __class__ can raise anything, or its referent can be gone. Either way forwarding stops.
-                classified, raw = try_forwarding_call(isinstance, buffer, io.RawIOBase, failures=(Exception,))
+                # Only standard weak reference proxies need a dynamic check of their target. The referent can
+                # be gone, or its __class__ lookup can fail. Either way forwarding stops. Like a failed write,
+                # any other exception propagates.
+                classified, raw = try_forwarding_call(
+                    isinstance, buffer, io.RawIOBase,
+                    failures=(OSError, ValueError, ReferenceError, AttributeError, TypeError),
+                )
                 if not classified or raw:
                     return False
         if not issubclass(type(written), int) or type(written) is bool:

@@ -8,6 +8,7 @@ import errno
 import fcntl
 import hashlib
 import html
+import inspect
 import io
 import json
 import os
@@ -470,6 +471,10 @@ def warn_quietly(message):
             warn(message)
 
 
+def exception_links(error):
+    return BaseException.__context__.__get__(error), BaseException.__cause__.__get__(error)
+
+
 def exception_chain(error):
     """Yield the error and the exceptions it carries as its cause or context."""
     pending = [error]
@@ -480,44 +485,83 @@ def exception_chain(error):
             continue
         seen[id(exception)] = exception
         yield exception
-        pending.extend((BaseException.__context__.__get__(exception), BaseException.__cause__.__get__(exception)))
+        pending.extend(exception_links(exception))
 
 
-def timeout_raised_during(error):
-    """Whether a caught error carries a timeout raised during the call that the error ended."""
-    # A caught exception's traceback starts at the frame that caught it.
-    call = BaseException.__traceback__.__get__(error).tb_frame
-    for exception in exception_chain(error):
-        if not issubclass(type(exception), TIMEOUT_ERRORS):
-            continue
-        traceback = BaseException.__traceback__.__get__(exception)
-        if traceback is None:
-            # A timeout that was never raised is new to this call.
-            return True
-        # A timeout raised earlier, such as the caller's exception context or one that a stream kept from
-        # an earlier failure, was last raised outside the call.
+def forwarding_traceback_frames(traceback, earlier_traceback, call, wrapper_frames):
+    resumable = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
+    frames = set()
+    while traceback is not None and traceback is not earlier_traceback:
         frame = traceback.tb_frame
-        while frame is not None and frame is not call:
-            frame = frame.f_back
-        if frame is call:
+        caller = frame
+        while caller is not call and caller.f_back is not None:
+            caller = caller.f_back
+        if caller is call:
+            frames.add(frame)
+        elif caller.f_code.co_flags & resumable and (frames or frame in wrapper_frames):
+            # An exited or suspended generator loses its caller link. A connected traceback
+            # can reach its frame directly or share it with a wrapper's traceback.
+            frames.add(frame)
+        elif frames:
+            # Re-raising a saved exception can append an older call or another thread's traceback.
+            break
+        traceback = traceback.tb_next
+    return frames
+
+
+def timeout_raised_during(error, earlier_exceptions):
+    """Whether a caught error carries a timeout raised during the call that the error ended."""
+    call = BaseException.__traceback__.__get__(error).tb_frame
+    no_frames = frozenset()
+    pending = [(error, no_frames)]
+    seen = {}
+    while pending:
+        exception, wrapper_frames = pending.pop()
+        identity = id(exception)
+        earlier = earlier_exceptions.get(identity)
+        traceback = BaseException.__traceback__.__get__(exception)
+        frames = forwarding_traceback_frames(traceback, earlier[1] if earlier is not None else None, call, wrapper_frames)
+        # A second wrapper can link more frames in the same exception. Follow its chain again
+        # only when it adds a link, so cycles stop once all reachable frames are found.
+        previous = seen.get(identity)
+        if previous is not None:
+            if frames <= previous[1]:
+                continue
+            frames.update(previous[1])
+        seen[identity] = (exception, frames)
+        if issubclass(type(exception), TIMEOUT_ERRORS) and (frames or (traceback is None and earlier is None)):
             return True
+        pending.extend(
+            (linked, frames)
+            for linked in exception_links(exception) if linked is not None
+        )
     return False
 
 
 def try_forwarding_call(operation, *args, method=None, failures=(OSError, ValueError)):
     """Return the call's success and result, propagating timeouts raised during the call."""
+    earlier_exceptions = {}
     try:
+        active = sys.exc_info()[1]
+        if active is not None:
+            # Keep the caller's original chain even if a wrapper reuses an exception and changes its cause.
+            earlier_exceptions = {
+                id(exception): (exception, BaseException.__traceback__.__get__(exception))
+                for exception in exception_chain(active)
+            }
         if method is not None:
             try:
                 operation = getattr(operation, method)
-            except AttributeError:
+            except AttributeError as error:
+                if timeout_raised_during(error, earlier_exceptions):
+                    raise
                 # A stream without this method cannot receive the output.
                 return False, None
         return True, operation(*args)
     except TIMEOUT_ERRORS:
         raise
     except failures as error:
-        if timeout_raised_during(error):
+        if timeout_raised_during(error, earlier_exceptions):
             raise
         return False, None
 
@@ -624,7 +668,9 @@ def forward_native_stdout(output):
     if size == 0:
         return
     chunks = native_stdout_chunks(descriptor, size)
-    classified, use_buffer = try_forwarding_call(uses_text_wrapper_write, stream)
+    classified, use_buffer = try_forwarding_call(
+        uses_text_wrapper_write, stream, failures=(OSError, ValueError, AttributeError),
+    )
     if not classified:
         return
     if use_buffer:

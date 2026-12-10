@@ -7,11 +7,11 @@ description: "Create, adapt, inspect, and verify assets in a Holodeck shader lib
 
 Locate the library checkout from the user's request or working directory. Confirm its `index.json`, `authoring.json`, `shared/`, and asset folders. An installed copy of this skill is not the library root. Use the chosen root explicitly in all tool commands.
 
-Read `docs/shader-library.md` and `docs/shader-authoring.md` in that checkout before creating or adapting a shader. They own the runtime, licensing, reference-inventory, and editorial contracts; do not duplicate or infer a different contract.
+Start with `docs/shader-library.md` in the chosen library checkout. Open the sections it links for the task at hand, including the runtime contract and licensing before adapting a shader. Resolve guide paths from the chosen library root.
 
 ## Find and compose
 
-Search names, tags, search terms and declared symbols with `rg` in `snippets/`, `references/`, and `shaders/`. Read relevant JSON specifications, snippet contracts and complete examples directly. Reference guidance is in `reference.json` fields, including optional Markdown `notes`. Read originals only when needed and permitted by their recorded license.
+Use the guide's technique view or metadata search to find candidates. Read relevant JSON specifications, snippet contracts and complete examples directly. Reference guidance is in `reference.json` fields, including optional Markdown `notes`. Read originals only when needed and permitted by their recorded license.
 
 For new assets, copy the matching directory from `templates/` into a new, valid unused ID directory. Check that the destination does not exist or resolve through a symlink before copying; refuse overwrites. Replace `__ID__` and `__NAME__` in all template files and refine the code, metadata and contract. Leave a new shader unlisted until selected. References are added manually with explicit provenance and SHA-256 inventories; preserve upstream bytes and notices.
 

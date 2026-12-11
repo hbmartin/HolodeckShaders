@@ -476,6 +476,9 @@ def try_forwarding_call(operation, *args, method=None, failures=(OSError, ValueE
         if method is not None:
             try:
                 operation = getattr(operation, method)
+            except TIMEOUT_ERRORS:
+                # On Python 3.9, a timeout can also inherit from AttributeError.
+                raise
             except AttributeError:
                 # A stream without this method cannot receive the output.
                 return False, None

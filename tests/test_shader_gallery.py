@@ -2653,6 +2653,31 @@ render(Path(root), {"shaders": ["aurora", "waves"]}, SimpleNamespace(shader=[sha
                     self.run_render(stdout=stream, native_output=b"Validated fixture library\n")
                     self.assert_provenance_rebuilt()
 
+    def test_a_timeout_during_stdout_method_lookup_cancels_before_native_work(self):
+        original = self.gallery_snapshot()
+        timeout_types = list(dict.fromkeys((TimeoutError, socket.timeout)))
+        for timeout in tuple(timeout_types):
+            try:
+                lookup_timeout = type(f"{timeout.__name__}DuringLookup", (timeout, AttributeError), {})
+            except TypeError:
+                # Newer Python versions give these exception bases incompatible instance layouts.
+                continue
+            timeout_types.append(lookup_timeout)
+
+        for timeout, method in itertools.product(timeout_types, ("write", "flush")):
+            with self.subTest(timeout=timeout.__name__, method=method):
+                self.reset_render_outputs()
+                deadline = timeout("stdout method lookup timed out")
+
+                def lookup(stream):
+                    raise deadline
+
+                stdout_type = type("TimingOutStdout", (DelegatingStdout,), {method: property(lookup)})
+                with self.assertRaises(timeout) as raised:
+                    self.run_render(stdout=stdout_type(io.StringIO()))
+                self.assertIs(raised.exception, deadline)
+                self.assert_cancelled_before_native(original)
+
     def test_a_timeout_during_stdout_flush_cancels_before_native_work(self):
         original = self.gallery_snapshot()
 

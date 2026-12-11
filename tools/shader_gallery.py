@@ -8,7 +8,6 @@ import errno
 import fcntl
 import hashlib
 import html
-import inspect
 import io
 import json
 import os
@@ -57,7 +56,6 @@ DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 DUPLICATE_TIMESTAMP = object()
 # Before Python 3.10, socket.timeout is its own OSError subclass, not TimeoutError.
 TIMEOUT_ERRORS = (TimeoutError, socket.timeout)
-RESUMABLE_FRAMES = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
 SHADER_ID_PATTERN = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 KEY_REPR = reprlib.Repr()
 KEY_REPR.maxstring = 120
@@ -472,144 +470,21 @@ def warn_quietly(message):
             warn(message)
 
 
-def exception_links(error):
-    return BaseException.__context__.__get__(error), BaseException.__cause__.__get__(error)
-
-
-def exception_chain(error):
-    """Yield the error and the exceptions it carries as its cause or context."""
-    pending = [error]
-    seen = {}
-    while pending:
-        exception = pending.pop()
-        if exception is None or id(exception) in seen:
-            continue
-        seen[id(exception)] = exception
-        yield exception
-        pending.extend(exception_links(exception))
-
-
-class ForwardingExceptions:
-    """Observe exception events in this thread for one stdout operation."""
-
-    def __init__(self):
-        self.exceptions = {}
-        self.frames = {}
-
-    def __enter__(self):
-        self.previous = sys.gettrace()
-        self.callback = self.trace
-        try:
-            sys.settrace(self.callback)
-        except (PermissionError, RuntimeError):
-            # An audit hook can disallow tracing. The operation can still run.
-            self.callback = None
-
-    def __exit__(self, *exc_info):
-        # A stream may have installed its own global hook during the call.
-        try:
-            if self.callback is not None and sys.gettrace() is self.callback:
-                sys.settrace(self.previous)
-        finally:
-            for frame, (_, local, saved_lines) in tuple(self.frames.items()):
-                if frame.f_trace is self.callback:
-                    self.restore_frame(frame, local, saved_lines)
-            self.frames.clear()
-            self.callback = None
-
-    @staticmethod
-    def restore_frame(frame, local, saved_lines):
-        frame.f_trace = local
-        if saved_lines is not None:
-            frame.f_trace_lines = saved_lines
-
-    def trace(self, frame, event, arg):
-        if self.callback is None:
-            return self.previous(frame, event, arg) if self.previous is not None else None
-        if event == "call":
-            parent = self.frames.get(frame.f_back)
-            scope = parent[0] if parent is not None else None
-            if frame.f_code.co_flags & RESUMABLE_FRAMES:
-                # Python delivers a call event on every resume of the same frame.
-                scope = object()
-            local = frame.f_trace
-            saved_lines = None
-            if self.previous is not None:
-                replacement = self.previous(frame, event, arg)
-                local = frame.f_trace if replacement is None else replacement
-            if self.previous is None or local is None:
-                saved_lines = frame.f_trace_lines
-                frame.f_trace_lines = False
-            self.frames[frame] = (scope, local, saved_lines)
-            return self.callback
-
-        scope, local, saved_lines = self.frames[frame]
-        if event == "exception":
-            exception = arg[1]
-            # Retain the exception so its identity cannot be reused during the call.
-            self.exceptions.setdefault(id(exception), (exception, set()))[1].add(scope)
-        if self.previous is not None and local is not None:
-            # Let a debugger see its own callback in f_trace and replace it as usual.
-            frame.f_trace = local
-            replacement = local(frame, event, arg)
-            local = frame.f_trace if replacement is None else replacement
-        if event == "return":
-            # A return event also occurs on yield. Leave the suspended frame's own hook in place.
-            del self.frames[frame]
-            self.restore_frame(frame, local, saved_lines)
-            return local
-        self.frames[frame] = (scope, local, saved_lines)
-        return self.callback
-
-    def timeout_raised_during(self, error, earlier_exceptions):
-        wrapper_scopes = set()
-        timeout_scopes = set()
-        for exception in exception_chain(error):
-            identity = id(exception)
-            observation = self.exceptions.get(identity)
-            scopes = observation[1] if observation is not None else ()
-            if issubclass(type(exception), TIMEOUT_ERRORS):
-                if None in scopes or (
-                    identity not in earlier_exceptions and BaseException.__traceback__.__get__(exception) is None
-                ):
-                    return True
-                timeout_scopes.update(scopes)
-            else:
-                wrapper_scopes.update(scopes)
-        # A timeout that stays within a generator can link to a wrapper raised in that resume.
-        # Handing the timeout back as a value, or keeping it for a later resume, leaves it detached.
-        return not wrapper_scopes.isdisjoint(timeout_scopes)
-
-
 def try_forwarding_call(operation, *args, method=None, failures=(OSError, ValueError)):
-    """Return the call's success and result, propagating timeouts raised during the call."""
-    earlier_exceptions = {}
-    observed = ForwardingExceptions()
-    looking_up_method = method is not None
+    """Return the call's success and result. Timeouts propagate; other failures are best effort."""
     try:
-        active = sys.exc_info()[1]
-        if active is not None:
-            # Keep the caller's original chain even if a wrapper reuses an exception and changes its cause.
-            earlier_exceptions = {id(exception): exception for exception in exception_chain(active)}
-        with observed:
-            if looking_up_method:
+        if method is not None:
+            try:
                 operation = getattr(operation, method)
-                looking_up_method = False
-            return True, operation(*args)
+            except AttributeError:
+                # A stream without this method cannot receive the output.
+                return False, None
+        return True, operation(*args)
     except TIMEOUT_ERRORS:
+        # TimeoutError is an OSError: a host deadline must stop render, not count as a failed write.
         raise
-    except failures as error:
-        if observed.timeout_raised_during(error, earlier_exceptions):
-            raise
+    except failures:
         return False, None
-    except AttributeError as error:
-        if not looking_up_method or observed.timeout_raised_during(error, earlier_exceptions):
-            raise
-        # A stream without this method cannot receive the output.
-        return False, None
-    finally:
-        # A saved exception's traceback can retain the forwarding frame.
-        observed.exceptions.clear()
 
 
 def write_render_stdout(text, *, flush=False):

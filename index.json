@@ -65,7 +65,8 @@
         "matrix-corridor",
         "mutara-veil",
         "prismatic-meadow",
-        "navicom-atlas"
+        "navicom-atlas",
+        "launch-operations"
       ]
     }
   ],
@@ -96,6 +97,7 @@
     "side-view-of-the-ocean",
     "mutara-veil",
     "prismatic-meadow",
-    "navicom-atlas"
+    "navicom-atlas",
+    "launch-operations"
   ]
 }

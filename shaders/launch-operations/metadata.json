@@ -1,0 +1,45 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.025,
+      0.16,
+      0.24
+    ],
+    [
+      1.0,
+      0.58,
+      0.18
+    ]
+  ],
+  "description": "A cinematic mission-control wall with a cyan Earth tracking globe, amber terminal countdown, launch vehicle schematic and flowing flight telemetry.",
+  "id": "launch-operations",
+  "name": "Launch Operations",
+  "shared": [
+    "common",
+    "fragment"
+  ],
+  "discovery": {
+    "tags": [
+      "space",
+      "mission-control",
+      "nasa",
+      "launch",
+      "earth",
+      "telemetry",
+      "countdown",
+      "computer-display",
+      "science-fiction"
+    ],
+    "moods": [
+      "calm"
+    ],
+    "motion": "steady"
+  },
+  "reuse": {
+    "snippets": [
+      "grid-lines"
+    ],
+    "references": []
+  }
+}

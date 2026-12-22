@@ -1,0 +1,44 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.06,
+      0.09,
+      0.3
+    ],
+    [
+      1.0,
+      0.24,
+      0.5
+    ]
+  ],
+  "description": "A vector targeting scope racing down a banking hexagonal conduit, with chevrons that hunt, close and lock on a spinning beacon before each pulse release.",
+  "id": "rift-run",
+  "name": "Rift Run",
+  "shared": [
+    "common",
+    "fragment"
+  ],
+  "discovery": {
+    "tags": [
+      "space",
+      "targeting",
+      "tunnel",
+      "wireframe",
+      "retro",
+      "vector",
+      "computer-display",
+      "science-fiction"
+    ],
+    "moods": [
+      "energetic"
+    ],
+    "motion": "fast"
+  },
+  "reuse": {
+    "snippets": [
+      "grid-lines"
+    ],
+    "references": []
+  }
+}

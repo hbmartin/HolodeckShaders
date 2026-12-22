@@ -64,7 +64,8 @@
         "warp-speed",
         "matrix-corridor",
         "mutara-veil",
-        "prismatic-meadow"
+        "prismatic-meadow",
+        "navicom-atlas"
       ]
     }
   ],
@@ -94,6 +95,7 @@
     "orange-flow",
     "side-view-of-the-ocean",
     "mutara-veil",
-    "prismatic-meadow"
+    "prismatic-meadow",
+    "navicom-atlas"
   ]
 }

@@ -1,0 +1,43 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.025,
+      0.2,
+      0.13
+    ],
+    [
+      1.0,
+      0.47,
+      0.095
+    ]
+  ],
+  "description": "A phosphor navigation atlas with wireframe planets, glowing routes and automatic target tracking.",
+  "id": "navicom-atlas",
+  "name": "Navicom Atlas",
+  "shared": [
+    "common",
+    "fragment"
+  ],
+  "discovery": {
+    "tags": [
+      "space",
+      "star-map",
+      "navigation",
+      "planets",
+      "retro",
+      "vector",
+      "computer-display"
+    ],
+    "moods": [
+      "calm"
+    ],
+    "motion": "steady"
+  },
+  "reuse": {
+    "snippets": [
+      "grid-lines"
+    ],
+    "references": []
+  }
+}

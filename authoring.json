@@ -37,6 +37,7 @@
       "hoskins-hash"
     ],
     "shaders/mutara-veil/body.metal": [],
+    "shaders/navicom-atlas/body.metal": [],
     "shaders/orange-flow/body.metal": [],
     "shaders/plasma/body.metal": [],
     "shaders/prismatic-meadow/body.metal": [

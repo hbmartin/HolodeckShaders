@@ -29,6 +29,7 @@
     "shaders/holodeck-grid/body.metal": [],
     "shaders/iridescent/body.metal": [],
     "shaders/kaleidoscope/body.metal": [],
+    "shaders/launch-operations/body.metal": [],
     "shaders/light-grid/body.metal": [
       "inferno"
     ],

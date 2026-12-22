@@ -65,7 +65,8 @@
         "matrix-corridor",
         "mutara-veil",
         "prismatic-meadow",
-        "navicom-atlas"
+        "navicom-atlas",
+        "launch-operations"
       ]
     }
   ],
@@ -97,6 +98,7 @@
     "mutara-veil",
     "prismatic-meadow",
     "navicom-atlas",
-    "ripple-light"
+    "ripple-light",
+    "launch-operations"
   ]
 }

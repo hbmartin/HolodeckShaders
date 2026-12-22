@@ -94,6 +94,11 @@
     "sourceSha256": "0784ad1b7afe7fa56dcc9e3997fc1faad1d9b7292501758ea3b90847d61eb7c8",
     "timeSeconds": 3
   },
+  "ripple-light": {
+    "previewSha256": "a1e430b922a4d5e0c957cc1afe1e315607ec0bc2974b3efc4b419d94769f0809",
+    "sourceSha256": "82bdc04aa5b423817072b39743fb3ae625afe5e080941dbde3f2144d2a679ee2",
+    "timeSeconds": 3
+  },
   "side-view-of-the-ocean": {
     "previewSha256": "d88e4c57c01fc866574e570af97e03008b05a251463fe74d96c13517cac6fb09",
     "sourceSha256": "f45b3d87e0d6dd7b764f92656a013b4801d01d8e7176452f43dd3b75da5cb936",

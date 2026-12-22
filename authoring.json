@@ -43,6 +43,7 @@
     "shaders/prismatic-meadow/body.metal": [
       "hoskins-hash"
     ],
+    "shaders/ripple-light/body.metal": [],
     "shaders/side-view-of-the-ocean/body.metal": [],
     "shaders/sonar-pulse/body.metal": [
       "inferno"

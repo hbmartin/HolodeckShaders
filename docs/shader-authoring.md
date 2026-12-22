@@ -12,7 +12,9 @@
 
 Bodies implement `float3 shade(float2 p, float time, float2 pixel)`. p is `(pixel-resolution/2)/resolution.y` with Y flipped upward; its vertical range is approximately -0.5 to 0.5 and horizontal range depends on aspect ratio. pixel uses Metal raster coordinates, with Y downward. time is seconds. Return RGB; the wrapper clamps to [0,1], returns alpha 1 and renders to an sRGB target. The 16-byte buffer-0 layout is float2 resolution, float time, float padding. Existing vertexShader/fragmentShader names must remain compatible.
 
-The current renderer supplies no texture channels, pointer/audio input, previous-frame buffers or additional passes. References requiring those features need explicit integration rather than a silent approximation. Helpers should state whether they return masks, distances, RGB light or complete colors.
+An interactive body can also define `fragmentShaderWithInput`. Keep the standard `shade` function for the shared wrapper and older renderers. The interactive entry point receives the same buffer 0 plus a 24-byte fragment buffer 1 containing `float2 position`, `float2 rippleOrigin`, `float rippleStartTime`, and `float padding`. Positions are normalized with the origin at the top left. The latest Play/Pause press sets the ripple origin and start time in shader seconds. A negative start time means no press has occurred. Mac playback and previews use centered positions and a negative start time. See [Ripple Light](../shaders/ripple-light/body.metal) for a complete example.
+
+Texture channels, audio input, previous-frame buffers, and additional passes require explicit integration. Helpers should state whether they return masks, distances, RGB light or complete colors.
 
 ## Discovery and curation
 

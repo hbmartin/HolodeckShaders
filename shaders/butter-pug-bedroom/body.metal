@@ -1,6 +1,6 @@
 // Butter Believe It — original Holodeck vector illustration and animation.
 // Orthographic isometric cutaway, authored analytic shapes; no external assets.
-// Melting and cartoon gas are looping single-pass illustrations, not fluid physics.
+// Melting and cartoon pooping are looping single-pass illustrations, not physics.
 float2 bpProject(float3 v) { return float2(.8660254*(v.x-v.y), .5*(v.x+v.y)+v.z-.20); }
 float bpCross(float2 a,float2 b) { return a.x*b.y-a.y*b.x; }
 float bpEdge(float2 p,float2 a,float2 b) { return bpCross(b-a,p-a)/max(length(b-a),1e-5); }
@@ -142,34 +142,36 @@ float3 shade(float2 p,float time,float2 pixel) {
     bpOval(col,q,lamp,float2(.032,.010),cream,aa);
     bpStroke(col,q,lamp,lamp+float2(0,.06),.003,cream,aa);
     col=mix(col,float3(1,.81,.42),bpQuad(q,lamp+float2(-.042,.055),lamp+float2(.042,.055),lamp+float2(.023,.105),lamp+float2(-.023,.105),aa));
-    // Pug beside the bay. Screen-space rounded forms retain a readable tiny face.
-    float2 dog=bpProject(float3(.28,-.22,.04));
+    // The pug now squats ON the butter; all contact points ride its melting top.
+    float2 dog=bpProject(float3(-.14,.006,.316+sag));
+    float effort=.5+.5*sin(t*2.4);
     float breathe=.002*sin(t*2.4);
     float3 fur=float3(.78,.58,.36),dark=float3(.21,.16,.13);
-    bpOval(col,q,dog+float2(.012,-.003),float2(.105,.024),float3(.24,.26,.20),aa,.35);
-    // Repeating puffs originate at the rump and drift towards the open side.
-    for(int i=3;i>=0;i--) {
-        float phase=fract(t*.25+float(i)*.25);
-        float2 c=dog+float2(.075+.20*phase,.055+.16*phase+.008*sin(t*2.0+float(i)));
-        float r=.017+.032*phase;
-        float opacity=.70*(1.0-smoothstep(.68,1.0,phase))*smoothstep(0.0,.08,phase);
-        for(int k=0;k<3;k++) {
-            float a=float(k)*2.094;
-            bpOval(col,q,c+r*.58*float2(cos(a),sin(a)),float2(r,r*.78),float3(.66,.80,.37),aa,opacity);
-        }
-        bpOval(col,q,c+float2(-r*.3,r*.25),float2(r*.45,r*.24),float3(.85,.91,.58),aa,opacity*.45);
+    bpOval(col,q,dog+float2(.006,-.003),float2(.087,.016),float3(.58,.40,.10),aa,.28);
+    float2 pile=dog+float2(.125,.002);
+    // Small translucent odor wisps rise from the pile, leaving the gag readable.
+    for(int i=0;i<3;i++) {
+        float phase=fract(t*.20+float(i)/3.0);
+        float opacity=.30*sin(phase*3.14159265);
+        float2 c=pile+float2(.012+.030*phase+.006*sin(t+float(i)),.057+.095*phase);
+        bpOval(col,q,c,float2(.012+.010*phase,.020+.012*phase),float3(.66,.80,.37),aa,opacity);
     }
-    bpOval(col,q,dog+float2(.012,.048+breathe),float2(.081,.049),fur,aa);
-    // Curled cinnamon-roll tail at the puff source.
-    float2 tail=dog+float2(.077,.079);
+    // Raised rump and bent hind leg make a squat silhouette instead of a sit.
+    bpOval(col,q,dog+float2(.012,.064+breathe),float2(.078,.044),fur,aa);
+    float2 tail=dog+float2(.077,.106+breathe);
     bpOval(col,q,tail,float2(.024,.025),fur,aa);
     bpOval(col,q,tail+float2(-.002,.001),float2(.014,.015),dark,aa);
     bpOval(col,q,tail+float2(-.005,.002),float2(.009,.010),fur,aa);
-    for(int i=0;i<3;i++) {
-        bpOval(col,q,dog+float2(-.040+float(i)*.044,.014),float2(.014,.029),fur*.9,aa);
-        bpOval(col,q,dog+float2(-.044+float(i)*.044,-.005),float2(.018,.010),fur,aa);
+    // Two straight forelegs and a folded rear haunch, with paws on the butter.
+    for(int i=0;i<2;i++) {
+        float x=-.047+float(i)*.025;
+        bpStroke(col,q,dog+float2(x,.055),dog+float2(x-.004,.008),.010,fur*.90,aa);
+        bpOval(col,q,dog+float2(x-.009,.001),float2(.017,.009),fur,aa);
     }
-    float2 head=dog+float2(-.052,.087+breathe);
+    bpOval(col,q,dog+float2(.055,.043+breathe),float2(.026,.030),fur*.88,aa);
+    bpStroke(col,q,dog+float2(.062,.033),dog+float2(.037,.012),.011,fur*.9,aa);
+    bpOval(col,q,dog+float2(.031,.002),float2(.022,.010),fur,aa);
+    float2 head=dog+float2(-.052,.099+breathe);
     bpOval(col,q,head,float2(.047,.052),fur*1.12,aa);
     bpOval(col,q,head+float2(-.039,.022),float2(.018,.030),dark,aa);
     bpOval(col,q,head+float2(.036,.024),float2(.017,.028),dark,aa);
@@ -187,5 +189,21 @@ float3 shade(float2 p,float time,float2 pixel) {
     // Teal collar with gold tag.
     bpStroke(col,q,head+float2(-.026,-.043),head+float2(.027,-.038),.005,float3(.12,.51,.50),aa);
     bpOval(col,q,head+float2(.002,-.046),float2(.006,.008),butter,aa);
+    // A stylized three-coil brown poop sits visibly on the golden top surface.
+    // One little pellet drops from the lifted rump each cycle; no simulation state.
+    float drop=fract(t*.32);
+    float falling=smoothstep(.05,.14,drop)*(1.0-smoothstep(.76,.91,drop));
+    float2 pellet=dog+float2(.092+.030*drop,.068-.037*drop*drop);
+    bpOval(col,q,pellet,float2(.008,.010),float3(.32,.15,.065),aa,falling);
+    bpOval(col,q,pile+float2(.002,-.006),float2(.036,.010),float3(.55,.35,.09),aa,.35);
+    float3 cocoa=float3(.36,.18,.085);
+    bpOval(col,q,pile+float2(0,.006),float2(.032,.015),cocoa*.77,aa);
+    bpOval(col,q,pile+float2(-.002,.010),float2(.029,.012),cocoa,aa);
+    bpOval(col,q,pile+float2(.001,.024),float2(.023,.013),cocoa*.80,aa);
+    bpOval(col,q,pile+float2(-.002,.027),float2(.021,.010),cocoa*1.12,aa);
+    bpOval(col,q,pile+float2(.002,.039),float2(.014,.011),cocoa*.92,aa);
+    bpStroke(col,q,pile+float2(.003,.042),pile+float2(.010,.052+.001*effort),.007,cocoa,aa);
+    bpStroke(col,q,pile+float2(-.017,.013),pile+float2(-.006,.016),.0025,float3(.58,.33,.15),aa);
+    bpStroke(col,q,pile+float2(-.011,.029),pile+float2(-.004,.032),.002,float3(.58,.33,.15),aa);
     return col;
 }

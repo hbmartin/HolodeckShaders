@@ -12,7 +12,7 @@
       0.57
     ]
   ],
-  "description": "A sunny isometric bedroom disaster: a giant golden butter stick melts over a rose quilt while an innocent pug releases drifting mint-green clouds beside the bay window.",
+  "description": "A sunny isometric bedroom disaster: a pug squats atop a giant golden butter stick on a rose-quilted bed, dropping cartoon poop while butter drips and tiny mint-green odor wisps rise.",
   "id": "butter-pug-bedroom",
   "name": "Butter Believe It",
   "shared": [
@@ -29,7 +29,9 @@
       "funny",
       "cartoon",
       "bay-window",
-      "melting"
+      "melting",
+      "poop",
+      "slapstick"
     ],
     "moods": [
       "dreamy"

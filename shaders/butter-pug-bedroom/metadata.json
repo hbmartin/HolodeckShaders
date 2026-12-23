@@ -1,0 +1,41 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      1.0,
+      0.72,
+      0.13
+    ],
+    [
+      0.28,
+      0.62,
+      0.57
+    ]
+  ],
+  "description": "A sunny isometric bedroom disaster: a pug squats atop a giant golden butter stick on a rose-quilted bed, dropping cartoon poop while butter drips and tiny mint-green odor wisps rise.",
+  "id": "butter-pug-bedroom",
+  "name": "Butter Believe It",
+  "shared": [
+    "common",
+    "fragment"
+  ],
+  "discovery": {
+    "tags": [
+      "isometric",
+      "bedroom",
+      "butter",
+      "pug",
+      "dog",
+      "funny",
+      "cartoon",
+      "bay-window",
+      "melting",
+      "poop",
+      "slapstick"
+    ],
+    "moods": [
+      "dreamy"
+    ],
+    "motion": "steady"
+  }
+}

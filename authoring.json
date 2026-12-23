@@ -45,6 +45,7 @@
       "hoskins-hash"
     ],
     "shaders/ripple-light/body.metal": [],
+    "shaders/rift-run/body.metal": [],
     "shaders/side-view-of-the-ocean/body.metal": [],
     "shaders/sonar-pulse/body.metal": [
       "inferno"
@@ -138,7 +139,8 @@
       "swiftshaders",
       "hoskins-hash"
     ],
-    "snippets/voronoi/example.metal": []
+    "snippets/voronoi/example.metal": [],
+    "shaders/butter-pug-bedroom/body.metal": []
   },
   "upstreamRequirements": {
     "ashima-webgl-noise": {

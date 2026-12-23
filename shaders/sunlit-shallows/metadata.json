@@ -12,23 +12,34 @@
       0.12
     ]
   ],
-  "description": "Sunbeams sway through clear shallows as caustics dance across the sand.",
+  "description": "A slate-backed shark with swept fins, five gills and an ivory belly dives toward the potato man and gulps him whole in a playful, non-graphic loop above caustic sand. Procedural shading and automatic choreography approximate realism and interaction; no touch input is available.",
   "discovery": {
     "moods": [
-      "calm",
-      "dreamy"
+      "dreamy",
+      "energetic"
     ],
-    "motion": "slow",
+    "motion": "steady",
     "tags": [
       "underwater",
       "ocean",
       "caustics",
       "light rays",
-      "water"
+      "water",
+      "shark",
+      "potato man",
+      "characters",
+      "walking",
+      "swimming",
+      "camera drift",
+      "realistic shark",
+      "great white",
+      "gulp",
+      "feeding",
+      "procedural skin"
     ]
   },
   "id": "sunlit-shallows",
-  "name": "Sunlit Shallows",
+  "name": "Shallows: One Big Gulp",
   "reuse": {
     "references": [
       "ghostty-shaders",

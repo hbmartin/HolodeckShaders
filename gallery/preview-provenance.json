@@ -9,6 +9,11 @@
     "sourceSha256": "b7786d5b6982c3517c2b95efe3685e1bb49676ca5b2c43920aca0a9dc33e45a6",
     "timeSeconds": 3
   },
+  "black-parade": {
+    "previewSha256": "25b6aa0aaf0aaf01c05a06e87a16009a8dd091b872f5704e56c0a8feb84b09c1",
+    "sourceSha256": "2bdaf7b097c4a5498d0866f482b1341c6fc0f43e7d42a3b2913dfb998364945b",
+    "timeSeconds": 10.0
+  },
   "brushed-gold": {
     "previewSha256": "8d80778bee1130c6627c0a7e47b151ea52b0e4c6459189b3b1cefb97ab337f39",
     "sourceSha256": "c02ea6cfebd35a04a87502c21ffa881393ee9acff48cd84e79a7a3c83de9cdec",

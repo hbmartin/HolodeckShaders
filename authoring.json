@@ -10,6 +10,7 @@
       "swiftui-new-metal-shaders"
     ],
     "shaders/aurora/body.metal": [],
+    "shaders/black-parade/body.metal": [],
     "shaders/brushed-gold/body.metal": [],
     "shaders/chrome/body.metal": [],
     "shaders/dramamine-sunset/body.metal": [],

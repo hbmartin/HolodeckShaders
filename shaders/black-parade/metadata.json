@@ -1,0 +1,47 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.62,
+      0.5,
+      0.36
+    ],
+    [
+      0.72,
+      0.06,
+      0.07
+    ]
+  ],
+  "description": "A sepia funeral march under a veiled sun. A towering skeleton drum major pumps his mace ahead of a bass drummer, a caparisoned skeleton horse and a float that tolls its bell over a heap of roses. Standards, bunting and crimson petals stream back while gas lamps and ruined spires scroll past.",
+  "discovery": {
+    "moods": [
+      "dreamy"
+    ],
+    "motion": "steady",
+    "tags": [
+      "parade",
+      "marching-band",
+      "skeletons",
+      "gothic",
+      "sepia",
+      "crimson",
+      "roses",
+      "horse",
+      "funeral-march",
+      "emo"
+    ]
+  },
+  "id": "black-parade",
+  "name": "Black Parade",
+  "reuse": {
+    "references": [],
+    "snippets": [
+      "value-noise",
+      "fbm"
+    ]
+  },
+  "shared": [
+    "common",
+    "fragment"
+  ]
+}

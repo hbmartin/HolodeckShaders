@@ -1,0 +1,46 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.2,
+      0.58,
+      0.74
+    ],
+    [
+      1.0,
+      0.6,
+      0.1
+    ]
+  ],
+  "description": "A sunny storybook yard where four cheerful dogs get on with their jobs: a builder hammers a doghouse roof, a gardener waters the flowers and waves, a cook flips pancakes and a courier trots past with a letter. Tails wag, hearts drift up and butterflies wander by.",
+  "discovery": {
+    "moods": [
+      "energetic"
+    ],
+    "motion": "steady",
+    "tags": [
+      "dogs",
+      "puppies",
+      "cartoon",
+      "storybook",
+      "kids",
+      "garden",
+      "sunny",
+      "working",
+      "pancakes",
+      "hearts"
+    ]
+  },
+  "id": "wagging-workday",
+  "name": "Wagging Workday",
+  "reuse": {
+    "references": [],
+    "snippets": [
+      "value-noise"
+    ]
+  },
+  "shared": [
+    "common",
+    "fragment"
+  ]
+}

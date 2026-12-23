@@ -124,6 +124,11 @@
     "sourceSha256": "9c3d35bc8e3121e183acee099ab0407e12162678d38c0237db54a3429776eaba",
     "timeSeconds": 3
   },
+  "wagging-workday": {
+    "previewSha256": "21bfe726fe3dc700bdaf06d87d9f147e6d179f44e25389ff80612483e710f476",
+    "sourceSha256": "a4ad4811c21405559f58229a7f39ee465f791721e21f0c25cb6963d22dbd4e6a",
+    "timeSeconds": 3
+  },
   "warp-speed": {
     "previewSha256": "718ccc9db425f51ab06e8112389b3699819d93134bfd088ac8908753f3efcc4d",
     "sourceSha256": "67302c18cbf6b7de0b6bd4087751e95c6d7b9c23e010ec38e9c3bf88a096a4e3",

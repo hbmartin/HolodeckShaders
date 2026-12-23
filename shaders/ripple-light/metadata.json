@@ -1,0 +1,27 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.02,
+      0.08,
+      0.18
+    ],
+    [
+      0.31,
+      0.82,
+      0.96
+    ]
+  ],
+  "description": "A point of light floats in deep blue. Drag on the Siri Remote clickpad to move it and press Play/Pause to send out a ripple.",
+  "discovery": {
+    "moods": ["calm"],
+    "motion": "slow",
+    "tags": ["glow", "interactive", "ripples"]
+  },
+  "id": "ripple-light",
+  "name": "Ripple Light",
+  "shared": [
+    "common",
+    "fragment"
+  ]
+}

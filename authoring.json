@@ -138,7 +138,8 @@
       "swiftshaders",
       "hoskins-hash"
     ],
-    "snippets/voronoi/example.metal": []
+    "snippets/voronoi/example.metal": [],
+    "shaders/butter-pug-bedroom/body.metal": []
   },
   "upstreamRequirements": {
     "ashima-webgl-noise": {

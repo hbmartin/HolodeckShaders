@@ -1,0 +1,46 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.1,
+      0.35,
+      0.29
+    ],
+    [
+      0.88,
+      0.65,
+      0.35
+    ]
+  ],
+  "description": "A warm storybook coffee shop run entirely by tricolor beagles. Two pairs pass espresso, cappuccino, layered latte and iced coffee between their paws, with milk pours, sipping, wagging tails and independently timed, changing orders.",
+  "id": "beagle-brew",
+  "name": "Beagle Brew",
+  "shared": [
+    "common",
+    "fragment"
+  ],
+  "discovery": {
+    "tags": [
+      "beagles",
+      "dogs",
+      "coffee",
+      "cafe",
+      "barista",
+      "espresso",
+      "latte",
+      "cartoon",
+      "storybook",
+      "cozy"
+    ],
+    "moods": [
+      "calm"
+    ],
+    "motion": "steady"
+  },
+  "reuse": {
+    "snippets": [
+      "value-noise"
+    ],
+    "references": []
+  }
+}

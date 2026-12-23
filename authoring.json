@@ -145,7 +145,8 @@
       "hoskins-hash"
     ],
     "snippets/voronoi/example.metal": [],
-    "shaders/butter-pug-bedroom/body.metal": []
+    "shaders/butter-pug-bedroom/body.metal": [],
+    "shaders/beagle-brew/body.metal": []
   },
   "upstreamRequirements": {
     "ashima-webgl-noise": {

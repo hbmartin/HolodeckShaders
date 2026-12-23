@@ -12,11 +12,11 @@
       0.12
     ]
   ],
-  "description": "A shark glides through sunlit water above a hat-wearing potato man strolling over caustic sand. A gentle automatic camera drift stands in for touch control, unavailable in this runtime.",
+  "description": "A slate-backed shark with swept fins, five gills and an ivory belly dives toward the potato man and gulps him whole in a playful, non-graphic loop above caustic sand. Procedural shading and automatic choreography approximate realism and interaction; no touch input is available.",
   "discovery": {
     "moods": [
-      "calm",
-      "dreamy"
+      "dreamy",
+      "energetic"
     ],
     "motion": "steady",
     "tags": [
@@ -30,11 +30,16 @@
       "characters",
       "walking",
       "swimming",
-      "camera drift"
+      "camera drift",
+      "realistic shark",
+      "great white",
+      "gulp",
+      "feeding",
+      "procedural skin"
     ]
   },
   "id": "sunlit-shallows",
-  "name": "Shallows Companions",
+  "name": "Shallows: One Big Gulp",
   "reuse": {
     "references": [
       "ghostty-shaders",

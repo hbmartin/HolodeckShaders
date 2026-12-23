@@ -25,6 +25,7 @@
     "shaders/force-shield/body.metal": [
       "ashima-webgl-noise"
     ],
+    "shaders/gingerbread-lane/body.metal": [],
     "shaders/green-caresses/body.metal": [],
     "shaders/holodeck-grid/body.metal": [],
     "shaders/iridescent/body.metal": [],

@@ -44,6 +44,11 @@
     "sourceSha256": "d4e8b241cc1748b64202d9f46a7d4b6286ee1f340326d8f1b1b0f4f865921ab9",
     "timeSeconds": 3
   },
+  "gingerbread-lane": {
+    "previewSha256": "2ef35d9ddbacbf1b12a11b07bacdf13d6fdb9b2090da66b8da1d98abbdeea972",
+    "sourceSha256": "0e06ce05592161d21c5db47f7f4913cd78e42158e1e7a843e928ac5a2260e451",
+    "timeSeconds": 3
+  },
   "green-caresses": {
     "previewSha256": "d11e17338f118d1b977ae45240e62a5cc41c1b7c59140eb4eeae5b0dd44ca736",
     "sourceSha256": "098d1c9db85b566725e873fbb018a9fe9b4c1f5977273c93da30ed5ad12fa8c4",

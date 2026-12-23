@@ -1,0 +1,45 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.05,
+      0.1,
+      0.28
+    ],
+    [
+      0.78,
+      0.44,
+      0.18
+    ]
+  ],
+  "description": "Snow falls on a candy-trimmed gingerbread house and a decorated tree, framed by twinkling string lights. Drag on the Siri Remote clickpad to walk the gingerbread man across the snow and press Play/Pause to make him hop.",
+  "discovery": {
+    "moods": [
+      "dreamy"
+    ],
+    "motion": "steady",
+    "tags": [
+      "christmas",
+      "holiday",
+      "snow",
+      "gingerbread",
+      "winter",
+      "lights",
+      "cartoon",
+      "interactive"
+    ]
+  },
+  "id": "gingerbread-lane",
+  "name": "Gingerbread Lane",
+  "reuse": {
+    "references": [],
+    "snippets": [
+      "layered-stars",
+      "value-noise"
+    ]
+  },
+  "shared": [
+    "common",
+    "fragment"
+  ]
+}

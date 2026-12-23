@@ -12,23 +12,29 @@
       0.12
     ]
   ],
-  "description": "Sunbeams sway through clear shallows as caustics dance across the sand.",
+  "description": "A shark glides through sunlit water above a hat-wearing potato man strolling over caustic sand. A gentle automatic camera drift stands in for touch control, unavailable in this runtime.",
   "discovery": {
     "moods": [
       "calm",
       "dreamy"
     ],
-    "motion": "slow",
+    "motion": "steady",
     "tags": [
       "underwater",
       "ocean",
       "caustics",
       "light rays",
-      "water"
+      "water",
+      "shark",
+      "potato man",
+      "characters",
+      "walking",
+      "swimming",
+      "camera drift"
     ]
   },
   "id": "sunlit-shallows",
-  "name": "Sunlit Shallows",
+  "name": "Shallows Companions",
   "reuse": {
     "references": [
       "ghostty-shaders",

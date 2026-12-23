@@ -1,0 +1,47 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.07,
+      0.14,
+      0.38
+    ],
+    [
+      0.86,
+      0.1,
+      0.12
+    ]
+  ],
+  "description": "Santa's sleigh crosses a snowy village on Christmas Eve while his reindeer answer the call of nature in mid-air. Tails lift, teeth grit and smiling droppings tumble onto the rooftops, pines and snowmen below, steaming where they land, as a green cloud blows back and Santa holds his nose.",
+  "discovery": {
+    "moods": [
+      "energetic"
+    ],
+    "motion": "steady",
+    "tags": [
+      "christmas",
+      "holiday",
+      "santa",
+      "sleigh",
+      "reindeer",
+      "snow",
+      "village",
+      "cartoon",
+      "funny",
+      "poop"
+    ]
+  },
+  "id": "yule-logs",
+  "name": "Yule Logs",
+  "reuse": {
+    "references": [],
+    "snippets": [
+      "layered-stars",
+      "value-noise"
+    ]
+  },
+  "shared": [
+    "common",
+    "fragment"
+  ]
+}

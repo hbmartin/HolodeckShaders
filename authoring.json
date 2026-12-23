@@ -48,6 +48,7 @@
     ],
     "shaders/ripple-light/body.metal": [],
     "shaders/rift-run/body.metal": [],
+    "shaders/saguaro-sunrise/body.metal": [],
     "shaders/side-view-of-the-ocean/body.metal": [],
     "shaders/sonar-pulse/body.metal": [
       "inferno"
@@ -62,6 +63,7 @@
       "warp-speed-2"
     ],
     "shaders/waves/body.metal": [],
+    "shaders/yule-logs/body.metal": [],
     "shared/common.metal": [
       "hoskins-hash"
     ],

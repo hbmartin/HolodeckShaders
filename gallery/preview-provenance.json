@@ -109,6 +109,11 @@
     "sourceSha256": "82bdc04aa5b423817072b39743fb3ae625afe5e080941dbde3f2144d2a679ee2",
     "timeSeconds": 3
   },
+  "saguaro-sunrise": {
+    "previewSha256": "26b9a4ac84fa31d2b8586e783bd527455ef89abfa3a32623afbf0438f6b3723b",
+    "sourceSha256": "c145e52a8b57b920ac3d27b68081976e1c550752b660e6f5acd4f3ec725a3ff9",
+    "timeSeconds": 24.0
+  },
   "side-view-of-the-ocean": {
     "previewSha256": "d88e4c57c01fc866574e570af97e03008b05a251463fe74d96c13517cac6fb09",
     "sourceSha256": "f45b3d87e0d6dd7b764f92656a013b4801d01d8e7176452f43dd3b75da5cb936",
@@ -143,5 +148,10 @@
     "previewSha256": "0a589949f175d6d6fa529acbff9b3c35a7e5ec5e4efe3dfa55bfc1bda8015034",
     "sourceSha256": "8e082d260cb010a7a392e250ed6db1d5452758daf3eb40c3f1693183b2cf7cc9",
     "timeSeconds": 3
+  },
+  "yule-logs": {
+    "previewSha256": "1c9e9a9d3bb5cb98cfe505db7a1cf39dd5410c819ce35830f20806e85e61dcff",
+    "sourceSha256": "83c7b8a8683047d5cd9100ea7be256e350b596bf673d572b2c3bf71c8edb1bcf",
+    "timeSeconds": 5.0
   }
 }

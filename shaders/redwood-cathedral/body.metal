@@ -90,12 +90,27 @@ float3 shade(float2 p, float time, float2 pixel) {
         float radius=0.68+0.75*h;
         if(i==1 || i==2) radius=1.42;
         float height=23.0+12.0*h2;
+        // Conservative broad phase, restricted to the still-visible ray segment.
+        // Every trunk/branch lies within this box; crowns include their full
+        // +/-0.10 sway and +/-4.5% needle flutter. rd.z is always positive.
+        // Bounds are deliberately padded: no geometry or detail is simplified.
+        float entry=max(0.0,(center.y-2.8-ro.z)/rd.z);
+        float exit=min(nearest,(center.y+2.8-ro.z)/rd.z);
+        if(entry>exit) continue;
+        float2 rayStart=ro.xy+rd.xy*entry;
+        float2 rayEnd=ro.xy+rd.xy*exit;
+        float2 rayMin=min(rayStart,rayEnd), rayMax=max(rayStart,rayEnd);
+        if(rayMax.x<center.x-5.5 || rayMin.x>center.x+5.5 ||
+           rayMax.y < -0.01 || rayMin.y>height+0.01) continue;
         float hit=rwTrunk(ro,rd,center,radius,height);
         if(hit>0.0 && hit<nearest) {
             nearest=hit; material=2; seed=fi; barkRadius=radius;
             local=ro+rd*hit-float3(center.x,0,center.y);
             normal=normalize(float3(local.x,radius*0.022,local.z));
         }
+        // The lowest crown is above height-9.83; branches are higher still.
+        // Keep the original near-to-far tests and tie order inside this bound.
+        if(rayMax.y<height-9.9) continue;
         for(int j=0;j<3;++j) {
             float fj=float(j), side=j==1 ? -1.0 : 1.0;
             float y=height-8.0+fj*3.0;
@@ -171,6 +186,9 @@ float3 shade(float2 p, float time, float2 pixel) {
         float fi=float(i);
         float2 base=float2(-0.95+fi*0.235,-0.56-0.05*hash21(float2(fi,3)));
         float size=0.18+0.13*hash21(float2(fi,8));
+        // All five curved fronds fit inside this padded square, including
+        // pinnae, stems and the original screen-space antialiasing footprint.
+        if(any(abs(p-base)>float2(1.1*size+0.002+aa))) continue;
         float fern=0.0;
         for(int j=0;j<5;++j) {
             float angle=(float(j)-2.0)*0.48+0.025*sin(breeze+fi);

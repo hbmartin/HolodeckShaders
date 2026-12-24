@@ -12,7 +12,7 @@
       0.65
     ]
   ],
-  "description": "A small pearl-and-titanium lunar fox bounds playfully across cratered silver regolith. Articulated paws paddle in low gravity, its flexible tail wags, and cyan optics catch the sunlight beneath a blue cloud-wrapped Earth. Procedural relief, hard shadows and physically inspired materials give the single-pass scene a cinematic realism.",
+  "description": "A curious pearl blob critter bounces and squishes on a visibly curved miniature moon. Cyan eyes, fused soft nubs and a tiny smile give it an alien personality. Overlapping impact bowls and regolith grain continue to the lunar horizon beneath a slowly turning, cloud-wrapped Earth.",
   "id": "moonbound-mischief",
   "name": "Moonbound Mischief",
   "shared": [
@@ -24,12 +24,12 @@
       "moon",
       "lunar",
       "critter",
-      "animal",
+      "blob",
       "sci-fi",
       "earth",
       "space",
-      "robot",
       "craters",
+      "curvature",
       "realistic"
     ],
     "moods": [

@@ -1,4 +1,5 @@
 // Moonbound Mischief — original Holodeck scene, geometry and animation.
+// Revised with a curved miniature moon, continuous impacts and a soft blob critter.
 // Uses canonical common.metal value-noise/fbm helpers; their Hoskins MIT
 // notice remains in the assembled source. No external geometry or images.
 // World units are metres; +Y is up. Materials return linear light.
@@ -24,14 +25,11 @@ float2 mmNear(float2 a,float d,float mat) {return d<a.x?float2(d,mat):a;}
 float3 mmCenter(float t) {
     return float3(.42*sin(mmTau*t/24.0), -.045+.23*(.5-.5*cos(mmTau*t/3.0)), .18*sin(mmTau*t/12.0));
 }
-// Prepare time-only trigonometry once for all march, normal, AO and shadow
-// queries at this pixel. Retain the original phases and rotation arithmetic.
+// Time-only bounce and wobble are prepared once and reused for every query.
 struct MMPose {
     float3 center;
-    float2 yaw, roll, head;
-    float2 ear[2];
-    float4 swing, lift, tailRise;
-    float tailWag;
+    float2 yaw, roll;
+    float squash, pulse;
 };
 float2 mmRotation(float a) { return float2(sin(a),cos(a)); }
 float2 mmRotatePrepared(float2 p,float2 sc) {
@@ -42,20 +40,8 @@ MMPose mmPreparePose(float t) {
     pose.center=mmCenter(t);
     pose.yaw=mmRotation(-.18-.17*sin(mmTau*t/12.0));
     pose.roll=mmRotation(.055*sin(mmTau*t/3.0));
-    pose.head=mmRotation(-.08*sin(mmTau*t/6.0));
-    for(int i=0;i<2;i++) {
-        float side=i==0?-1.0:1.0;
-        pose.ear[i]=mmRotation(-.20+side*.12*sin(mmTau*t/4.0));
-    }
-    for(int i=0;i<4;i++) {
-        float front=i<2?1.0:-1.0,side=(i%2)==0?1.0:-1.0;
-        float phase=mmTau*t/3.0+front*1.2+side*.8;
-        pose.swing[i]=sin(phase);
-        pose.lift[i]=.045+.065*(.5+.5*cos(phase));
-        float f=float(i+1)/4.0;
-        pose.tailRise[i]=.68+.33*f+.09*sin(f*4.0+mmTau*t/3.0);
-    }
-    pose.tailWag=sin(mmTau*t/2.0);
+    pose.squash=1.0+.075*cos(mmTau*t/3.0);
+    pose.pulse=sin(mmTau*t/3.0);
     return pose;
 }
 float3 mmLocal(float3 p,thread const MMPose &pose) {
@@ -64,92 +50,81 @@ float3 mmLocal(float3 p,thread const MMPose &pose) {
     p.xy=mmRotatePrepared(p.xy,pose.roll);
     return p;
 }
-// IDs: 1 ceramic, 2 graphite joints, 3 titanium, 4 cyan optics, 5 gold.
+// A single soft pear-shaped creature, with three fused pseudopods.
+// No separate head, muzzle, ears, tail or articulated quadruped anatomy.
+// IDs: 1 pearl skin, 2 dark eye sockets, 4 cyan eyes.
 float2 mmAnimal(float3 p,thread const MMPose &pose) {
     float3 q=mmLocal(p,pose);
-    float2 d=float2(mmEll(q-float3(-.12,.66,0),float3(.53,.35,.30)),1);
-    // Dark neck gasket, overlaid by the pearl shell of the big curious head.
-    d=mmNear(d,mmEll(q-float3(.32,.89,.04),float3(.24,.25,.24)),2);
-    float3 h=q-float3(.37,1.08,.08);
-    h.xy=mmRotatePrepared(h.xy,pose.head);
-    float skull=mmEll(h,float3(.33,.29,.29));
-    float snout=mmEll(h-float3(.23,-.075,.10),float3(.24,.14,.22));
-    d=mmNear(d,mmUnion(skull,snout,.08),1);
-    // Long tapered sensor ears, capped in warm metal.
+    q.y=.68+(q.y-.68)/pose.squash;
+    q.xz*=sqrt(pose.squash);
+    float body=mmEll(q-float3(0,.64,0),float3(.59,.55,.46));
+    body=mmUnion(body,mmEll(q-float3(-.07,.99,-.035),float3(.39,.40,.35)),.22);
+    for(int i=0;i<3;i++) {
+        float angle=mmTau*float(i)/3.0+.30;
+        float3 nub=float3(.39*cos(angle),.17+.035*pose.pulse*cos(angle),.33*sin(angle));
+        body=mmUnion(body,mmEll(q-nub,float3(.25,.18,.23)),.16);
+    }
+    // Small side lobes merge into the silhouette like soft jelly flippers.
     for(int i=0;i<2;i++) {
         float side=i==0?-1.0:1.0;
-        float3 e=h-float3(-.035,.23,side*.18);
-        e.xy=mmRotatePrepared(e.xy,pose.ear[i]);
-        d=mmNear(d,mmEll(e-float3(0,.17,0),float3(.105,.255,.075)),1);
-        d=mmNear(d,mmEll(e-float3(.024,.19,.042),float3(.062,.173,.042)),3);
-        d=mmNear(d,length(e-float3(.0,.402,0))-.047,5);
+        body=mmUnion(body,mmEll(q-float3(side*.54,.64+.045*side*pose.pulse,0),
+            float3(.18,.19,.21)),.14);
     }
-    // Two recessed optical lenses. Forward is +X, nearer lens is +Z.
+    float2 d=float2(body*.85,1);
+    // Both eyes share the same broad face, looking toward the camera (+Z).
     for(int i=0;i<2;i++) {
         float side=i==0?-1.0:1.0;
-        float3 e=h-float3(.175,.047,side*.235);
-        e.xz=mmRotate(e.xz,side*.40);
-        d=mmNear(d,mmEll(e,float3(.126,.116,.058)),3);
-        d=mmNear(d,mmEll(e-float3(.0,0,side*.036),float3(.090,.080,.034)),2);
-        d=mmNear(d,mmEll(e-float3(.018,.005,side*.060),float3(.047,.051,.015)),4);
+        float3 e=q-float3(side*.205,.94,.329);
+        d=mmNear(d,mmEll(e,float3(.118,.139,.069))*.85,2);
+        d=mmNear(d,mmEll(e-float3(0,.009,.051),float3(.075,.094,.032))*.85,4);
     }
-    d=mmNear(d,mmEll(h-float3(.441,-.055,.113),float3(.067,.054,.094)),2);
-    // Four exposed articulated legs; outstretched paws paddle during each hop.
-    for(int i=0;i<4;i++) {
-        float front=i<2?1.0:-1.0,side=(i%2)==0?1.0:-1.0;
-        float swing=pose.swing[i],lift=pose.lift[i];
-        float3 hip=float3(front*.32-.09,.60,side*.23);
-        float3 knee=hip+float3(-front*.10+.09*swing,-.24,side*.045);
-        float3 foot=float3(hip.x+.17*swing,lift,side*.29);
-        d=mmNear(d,length(q-hip)-.125,3);
-        d=mmNear(d,mmCapsule(q,hip,knee,.083),1);
-        d=mmNear(d,length(q-knee)-.084,2);
-        d=mmNear(d,mmCapsule(q,knee,foot+float3(0,.045,0),.055),3);
-        d=mmNear(d,mmEll(q-foot,float3(.15,.078,.105)),1);
-        d=mmNear(d,mmEll(q-foot+float3(0,.047,0),float3(.13,.034,.095)),2);
-    }
-    // Segmented, wagging fox tail with a ceramic tip.
-    float3 a=float3(-.52,.68,-.02);
-    for(int i=0;i<4;i++) {
-        float f=float(i+1)/4.0;
-        float3 b=float3(-.52-.55*f,pose.tailRise[i],-.02+.19*f*pose.tailWag);
-        d=mmNear(d,mmCapsule(q,a,b,.10-.052*f),i==3?1:3);
-        d=mmNear(d,length(q-b)-(.094-.046*f),i==3?4:2);a=b;
-    }
-    // Small gilded energy pack on the back.
-    d=mmNear(d,mmEll(q-float3(-.20,.982,-.025),float3(.24,.068,.19)),3);
-    d=mmNear(d,mmEll(q-float3(-.20,1.025,.0),float3(.15,.03,.095)),5);
+    // A shallow curved smile engraved in the pearl, without a protruding nose.
+    float2 smile=float2(q.x,q.y-.73-.45*q.x*q.x);
+    float mouth=max(length(float2(smile.y,q.z-(.456-.7*q.x*q.x)))-.012,abs(q.x)-.12);
+    if(mouth<d.x) d=float2(mouth,2);
     return d;
 }
 
-// Isolated impact bowls have zero displacement outside their own cell.
+// Deliberately miniature lunar radius makes the curvature visible from nearby.
+constant float mmMoonRadius=100.0;
+constant float3 mmMoonCenter=float3(0,-100.10,0);
+// Evaluate neighboring impacts so bowls cross lattice boundaries seamlessly.
+// Identical world-space density and depth apply from foreground to horizon.
 float mmCrater(float2 p,float scale,float seed) {
-    float2 cell=floor(p/scale),f=fract(p/scale)-.5;
-    // These factors have exact zero support; avoid all bowl/rim work there.
-    float edge=1.0-smoothstep(.34,.48,max(abs(f.x),abs(f.y)));
-    if(edge==0.0) return 0.0;
-    float h=hash21(cell+seed);
-    float occupancy=smoothstep(.18,.35,h);
-    if(occupancy==0.0) return 0.0;
-    float2 offset=.16*float2(sin(h*39.0),cos(h*71.0));
-    float r=length(f-offset)/(.20+.12*h);
-    float bowl=-.085*(1.0-smoothstep(.0,1.0,r));
-    // Broad, eroded rims; compact support keeps adjacent cells continuous.
-    float rim=.014*exp(-18.0*(r-1.0)*(r-1.0));
-    return scale*(bowl+rim)*edge*occupancy;
+    float2 cell=floor(p/scale);
+    float result=0.0;
+    for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++) {
+        float2 id=cell+float2(i,j);
+        float2 local=p/scale-id-.5;
+        if(max(abs(local.x),abs(local.y))>.71) continue;
+        float h=hash21(id+seed);
+        float2 offset=float2(hash21(id+seed+17.1),hash21(id+seed+83.7));
+        float2 delta=p/scale-id-(.24+.52*offset);
+        float radius=.21+.13*h;
+        float r2=dot(delta,delta)/(radius*radius);
+        if(r2>1.69) continue;
+        float r=sqrt(r2);
+        float bowl=-.080*pow(max(1.0-r2,0.0),2.0);
+        float rim=.018*exp(-40.0*(r-1.0)*(r-1.0));
+        result+=scale*(bowl+rim)*(1.0-smoothstep(1.12,1.30,r));
+    }
+    return result;
 }
-float mmGround(float2 p) {
-    if(dot(p,p)>=784.0) return -.10;
-    float relief=.035*noise2(p*2.3)+.065*noise2(p*.30)
-        +mmCrater(p,3.8,19.0)+mmCrater(p+9.3,1.15,41.0)
-        +.24*smoothstep(8.0,18.0,length(p))*noise2(p*.16);
-    // Finite detail joins an exact distant plane, with no marching cutoff edge.
-    return -.10+relief*(1.0-smoothstep(18.0,28.0,length(p)));
+float mmRelief(float2 p) {
+    return .028*noise2(p*2.3)+.040*noise2(p*.30)
+        +mmCrater(p,3.8,19.0)+mmCrater(p+9.3,1.15,41.0);
 }
-float3 mmGroundNormal(float2 p,float eps) {
-    float a=mmGround(p-float2(eps,0)),b=mmGround(p+float2(eps,0));
-    float c=mmGround(p-float2(0,eps)),d=mmGround(p+float2(0,eps));
-    return normalize(float3(a-b,2.0*eps,c-d));
+float mmGround(float3 p) {
+    float3 v=p-mmMoonCenter;
+    float radius=length(v);
+    float2 surface=v.xz*(mmMoonRadius/max(radius,.001));
+    return radius-mmMoonRadius-mmRelief(surface);
+}
+float3 mmGroundNormal(float3 p,float eps) {
+    return normalize(float3(
+        mmGround(p+float3(eps,0,0))-mmGround(p-float3(eps,0,0)),
+        mmGround(p+float3(0,eps,0))-mmGround(p-float3(0,eps,0)),
+        mmGround(p+float3(0,0,eps))-mmGround(p-float3(0,0,eps))));
 }
 float mmShadow(float3 p,float3 l,thread const MMPose &pose) {
     float k=.018,shade=1.0;
@@ -248,48 +223,47 @@ float3 mmSky(float2 p,float2 pixel,float t) {
 
 float3 shade(float2 p,float time,float2 pixel) {
     float t=fmod(max(time,0.0),600.0);
-    float3 ro=float3(3.1,1.75,5.5), target=float3(-.04,.95,0);
+    float3 ro=float3(3.1,1.75,5.5), target=float3(-.04,.65,0);
     float3 fw=normalize(target-ro),rt=normalize(cross(fw,float3(0,1,0))),up=cross(rt,fw);
     float3 rd=normalize(fw*1.55+rt*p.x+up*p.y);
     float3 col=mmSky(p,pixel,t);
     float groundT=1e20;
-    // An exact far plane guarantees continuous ground up to the horizon.
-    // Ray marching only refines the finite relief region, never sky coverage.
-    if(rd.y<0.0) groundT=(-.10-ro.y)/rd.y;
-    float terrainB=dot(ro,rd);
-    float terrainDisc=terrainB*terrainB-dot(ro,ro)+28.1*28.1;
-    if(terrainDisc>0.0 && rd.y<0.0) {
-        float dist=max(.1,-terrainB-sqrt(terrainDisc));
-        // All relief is below y=.4; skip empty space above that slab.
-        dist=max(dist,(.4-ro.y)/rd.y);
-        float end=min(-terrainB+sqrt(terrainDisc),(-.55-ro.y)/rd.y);
-        float previous=dist;
-        for(int i=0;i<128;i++) {
+    // Resolve grazing contacts to a fraction of a pixel instead of demanding
+    // sub-millimetre convergence at the distant silhouette.
+    float rayFootprint=max(length(dfdx(rd)),length(dfdy(rd)));
+    // Bound the entire displaced sphere, then march its radial relief field.
+    // Missed rays remain space: there is no planar horizon or detail cutoff.
+    float3 moonOC=ro-mmMoonCenter;
+    float terrainB=dot(moonOC,rd);
+    float bound=mmMoonRadius+.20;
+    float terrainDisc=terrainB*terrainB-dot(moonOC,moonOC)+bound*bound;
+    if(terrainDisc>0.0) {
+        float dist=max(.01,-terrainB-sqrt(terrainDisc));
+        float end=-terrainB+sqrt(terrainDisc);
+        for(int i=0;i<192;i++) {
             if(dist>end) break;
-            float3 x=ro+rd*dist;float h=x.y-mmGround(x.xz);
-            if(h<max(.001,.00012*dist)) {
-                float lo=previous,hi=dist;
-                // Refine crossed relief instead of shading an overshot sample.
-                for(int j=0;j<7;j++) {
-                    float mid=.5*(lo+hi);float3 v=ro+rd*mid;
-                    if(v.y>mmGround(v.xz)) lo=mid; else hi=mid;
-                }
-                groundT=.5*(lo+hi);break;
-            }
-            previous=dist;
-            dist+=max(.012,h*.85);
+            float h=mmGround(ro+rd*dist);
+            if(h<max(.0008,.25*dist*rayFootprint)) { groundT=dist;break; }
+            dist+=max(.0005,h*.68);
         }
-        // A shallow ray may use its iteration allowance before convergence.
-        // Bracket the remaining continuous heightfield against its lower slab.
-        if(dist<=end && groundT>dist) {
-            float3 v=ro+rd*end;
-            if(v.y<=mmGround(v.xz)) {
-                float lo=previous,hi=end;
-                for(int j=0;j<16;j++) {
-                    float mid=.5*(lo+hi);float3 w=ro+rd*mid;
-                    if(w.y>mmGround(w.xz)) lo=mid; else hi=mid;
+        // Exhaustion is not a miss. Search the remaining outer-shell chord
+        // for a sign bracket, including rays that never meet the inner globe.
+        // The fixed samples are only used by unresolved near-tangent rays.
+        if(groundT>1e19 && dist<end) {
+            float lo=dist;
+            float stepSize=(end-dist)/128.0;
+            for(int j=1;j<=128;j++) {
+                float hi=dist+stepSize*float(j);
+                float h=mmGround(ro+rd*hi);
+                if(h<max(.0008,.25*hi*rayFootprint)) {
+                    for(int k=0;k<14;k++) {
+                        float mid=.5*(lo+hi);
+                        float tolerance=max(.0008,.25*mid*rayFootprint);
+                        if(mmGround(ro+rd*mid)>tolerance) lo=mid; else hi=mid;
+                    }
+                    groundT=.5*(lo+hi);break;
                 }
-                groundT=.5*(lo+hi);
+                lo=hi;
             }
         }
     }
@@ -314,15 +288,16 @@ float3 shade(float2 p,float time,float2 pixel) {
     if(groundT<1e19 && groundT<hitT) {
         float3 x=ro+rd*groundT;
         float eps=max(.003,groundT*.0007);
-        float3 n=mmGroundNormal(x.xz,eps);
-        float grain=noise2(x.xz*170.0),patch=fbm(x.xz*2.8);
-        n=normalize(n+float3(noise2(x.xz*55.0)-.5,0,noise2(x.zx*55.0+18.0)-.5)*.19/(1.0+groundT*.15));
+        float3 n=mmGroundNormal(x,eps);
+        float2 surface=(x-mmMoonCenter).xz*(mmMoonRadius/length(x-mmMoonCenter));
+        float grain=noise2(surface*170.0),patch=fbm(surface*2.8);
+        n=normalize(n+float3(noise2(surface*55.0)-.5,0,noise2(surface.yx*55.0+18.0)-.5)*.19/(1.0+groundT*.15));
         float3 base=mix(float3(.22,.225,.23),float3(.43,.415,.385),patch)*(.84+.28*grain);
         base=mix(base,float3(.31,.31,.30),smoothstep(12.0,60.0,groundT));
         float shadow=1.0;
         if(groundShadow) shadow=mmShadow(x+n*.012,light,pose);
         float diffuse=max(dot(n,light),0.0);
-        float relief=clamp(.65+3.0*(x.y-mmGround(x.xz+light.xz*.18)),.16,1.0);
+        float relief=clamp(.72+3.0*mmGround(x+light*.18),.22,1.0);
         float contact=1.0-.50*exp(-dot((x.xz-mmCenter(t).xz)/float2(.70,.43),(x.xz-mmCenter(t).xz)/float2(.70,.43)));
         col=base*(float3(.016,.024,.040)*contact+float3(1.65,1.54,1.35)*diffuse*shadow*relief);
     } else if(hitT<1e19) {
@@ -335,8 +310,8 @@ float3 shade(float2 p,float time,float2 pixel) {
         if(mat>1.5&&mat<2.5) {base=float3(.019,.027,.034);rough=.43;metallic=.4;}
         if(mat>2.5&&mat<3.5) {base=float3(.28,.34,.39);rough=.23;metallic=.85;}
         if(mat>4.5) {base=float3(.63,.36,.10);rough=.27;metallic=.78;}
-        float seam=pow(.5+.5*cos(q.x*52.0+q.y*7.0),24.0)*smoothstep(.85,.96,q.y);
-        if(mat<1.5) base*=1.0-.21*seam;
+        // Smooth pearl skin lets the changing blob silhouette carry the motion.
+        if(mat<1.5) {rough=.38;metallic=.08;}
         base*=.96+.07*noise2(float2(q.x+q.z,q.y)*180.0);
         float ndl=max(dot(n,light),0.0),ndv=max(dot(n,-rd),.001);
         float3 halfway=normalize(light-rd);

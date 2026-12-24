@@ -154,6 +154,11 @@
     "sourceSha256": "f45b3d87e0d6dd7b764f92656a013b4801d01d8e7176452f43dd3b75da5cb936",
     "timeSeconds": 3
   },
+  "solar-inlet": {
+    "previewSha256": "e545aa32a5b039dacccfe9cdeb2ce5fb8b9a0859bc8f221a269216c1cead5ef9",
+    "sourceSha256": "d6ba288cca1c45fc7ca0233132ca55daa18c13820e6da6ea5668371daf18f4e5",
+    "timeSeconds": 3
+  },
   "sunlit-shallows": {
     "previewSha256": "acd0c21172083bdeaf273027ece4b427827a4adb0bae82371ef0d7eaf1bfc157",
     "sourceSha256": "a7f5e15722c506b4c406cc27d9f0a76e43fe970b147836d75edee59705a5a83c",

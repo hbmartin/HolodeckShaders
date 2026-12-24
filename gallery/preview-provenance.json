@@ -1,4 +1,9 @@
 {
+  "a-word-takes-shape": {
+    "previewSha256": "45168cfaf4c3f62b7bd71210400340247ec7ef7a648b4a42df40311bb70624f9",
+    "sourceSha256": "47d89caf934efcb1744e21d31b8324e3eb35cec56b959ed9ef110919aacef357",
+    "timeSeconds": 23.0
+  },
   "apollonian-twist": {
     "previewSha256": "e7466774964cd74e50ea4d09c5176a979ccb76341c23bde8a766c4da44004fb6",
     "sourceSha256": "15efbb690d61896ec8a3b255f4c74abf4e95188f1c70de326a3ae7ae0ae48d1a",

@@ -75,3 +75,9 @@ jobs:
         env:
           CHECKER_ARTIFACT: ${{ steps.checker.outputs.artifactPath }}
         run: python3 -I tools/shader_gallery.py build --checker-artifact "$CHECKER_ARTIFACT"
+      - name: Require a current gallery still for every indexed shader
+        if: >-
+          ${{ !cancelled() && steps.checker.outcome == 'success' && matrix.python-version == '3.15' }}
+        env:
+          CHECKER_ARTIFACT: ${{ steps.checker.outputs.artifactPath }}
+        run: python3 -I tools/shader_gallery.py check --checker-artifact "$CHECKER_ARTIFACT"

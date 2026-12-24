@@ -24,20 +24,54 @@ float2 mmNear(float2 a,float d,float mat) {return d<a.x?float2(d,mat):a;}
 float3 mmCenter(float t) {
     return float3(.42*sin(mmTau*t/24.0), -.045+.23*(.5-.5*cos(mmTau*t/3.0)), .18*sin(mmTau*t/12.0));
 }
-float3 mmLocal(float3 p,float t) {
-    p-=mmCenter(t);
-    p.xz=mmRotate(p.xz,-.18-.17*sin(mmTau*t/12.0));
-    p.xy=mmRotate(p.xy,.055*sin(mmTau*t/3.0));
+// Prepare time-only trigonometry once for all march, normal, AO and shadow
+// queries at this pixel. Retain the original phases and rotation arithmetic.
+struct MMPose {
+    float3 center;
+    float2 yaw, roll, head;
+    float2 ear[2];
+    float4 swing, lift, tailRise;
+    float tailWag;
+};
+float2 mmRotation(float a) { return float2(sin(a),cos(a)); }
+float2 mmRotatePrepared(float2 p,float2 sc) {
+    return float2(sc.y*p.x-sc.x*p.y,sc.x*p.x+sc.y*p.y);
+}
+MMPose mmPreparePose(float t) {
+    MMPose pose;
+    pose.center=mmCenter(t);
+    pose.yaw=mmRotation(-.18-.17*sin(mmTau*t/12.0));
+    pose.roll=mmRotation(.055*sin(mmTau*t/3.0));
+    pose.head=mmRotation(-.08*sin(mmTau*t/6.0));
+    for(int i=0;i<2;i++) {
+        float side=i==0?-1.0:1.0;
+        pose.ear[i]=mmRotation(-.20+side*.12*sin(mmTau*t/4.0));
+    }
+    for(int i=0;i<4;i++) {
+        float front=i<2?1.0:-1.0,side=(i%2)==0?1.0:-1.0;
+        float phase=mmTau*t/3.0+front*1.2+side*.8;
+        pose.swing[i]=sin(phase);
+        pose.lift[i]=.045+.065*(.5+.5*cos(phase));
+        float f=float(i+1)/4.0;
+        pose.tailRise[i]=.68+.33*f+.09*sin(f*4.0+mmTau*t/3.0);
+    }
+    pose.tailWag=sin(mmTau*t/2.0);
+    return pose;
+}
+float3 mmLocal(float3 p,thread const MMPose &pose) {
+    p-=pose.center;
+    p.xz=mmRotatePrepared(p.xz,pose.yaw);
+    p.xy=mmRotatePrepared(p.xy,pose.roll);
     return p;
 }
 // IDs: 1 ceramic, 2 graphite joints, 3 titanium, 4 cyan optics, 5 gold.
-float2 mmAnimal(float3 p,float t) {
-    float3 q=mmLocal(p,t);
+float2 mmAnimal(float3 p,thread const MMPose &pose) {
+    float3 q=mmLocal(p,pose);
     float2 d=float2(mmEll(q-float3(-.12,.66,0),float3(.53,.35,.30)),1);
     // Dark neck gasket, overlaid by the pearl shell of the big curious head.
     d=mmNear(d,mmEll(q-float3(.32,.89,.04),float3(.24,.25,.24)),2);
     float3 h=q-float3(.37,1.08,.08);
-    h.xy=mmRotate(h.xy,-.08*sin(mmTau*t/6.0));
+    h.xy=mmRotatePrepared(h.xy,pose.head);
     float skull=mmEll(h,float3(.33,.29,.29));
     float snout=mmEll(h-float3(.23,-.075,.10),float3(.24,.14,.22));
     d=mmNear(d,mmUnion(skull,snout,.08),1);
@@ -45,7 +79,7 @@ float2 mmAnimal(float3 p,float t) {
     for(int i=0;i<2;i++) {
         float side=i==0?-1.0:1.0;
         float3 e=h-float3(-.035,.23,side*.18);
-        e.xy=mmRotate(e.xy,-.20+side*.12*sin(mmTau*t/4.0));
+        e.xy=mmRotatePrepared(e.xy,pose.ear[i]);
         d=mmNear(d,mmEll(e-float3(0,.17,0),float3(.105,.255,.075)),1);
         d=mmNear(d,mmEll(e-float3(.024,.19,.042),float3(.062,.173,.042)),3);
         d=mmNear(d,length(e-float3(.0,.402,0))-.047,5);
@@ -63,8 +97,7 @@ float2 mmAnimal(float3 p,float t) {
     // Four exposed articulated legs; outstretched paws paddle during each hop.
     for(int i=0;i<4;i++) {
         float front=i<2?1.0:-1.0,side=(i%2)==0?1.0:-1.0;
-        float phase=mmTau*t/3.0+front*1.2+side*.8;
-        float swing=sin(phase),lift=.045+.065*(.5+.5*cos(phase));
+        float swing=pose.swing[i],lift=pose.lift[i];
         float3 hip=float3(front*.32-.09,.60,side*.23);
         float3 knee=hip+float3(-front*.10+.09*swing,-.24,side*.045);
         float3 foot=float3(hip.x+.17*swing,lift,side*.29);
@@ -79,7 +112,7 @@ float2 mmAnimal(float3 p,float t) {
     float3 a=float3(-.52,.68,-.02);
     for(int i=0;i<4;i++) {
         float f=float(i+1)/4.0;
-        float3 b=float3(-.52-.55*f,.68+.33*f+.09*sin(f*4.0+mmTau*t/3.0),-.02+.19*f*sin(mmTau*t/2.0));
+        float3 b=float3(-.52-.55*f,pose.tailRise[i],-.02+.19*f*pose.tailWag);
         d=mmNear(d,mmCapsule(q,a,b,.10-.052*f),i==3?1:3);
         d=mmNear(d,length(q-b)-(.094-.046*f),i==3?4:2);a=b;
     }
@@ -92,14 +125,17 @@ float2 mmAnimal(float3 p,float t) {
 // Isolated impact bowls have zero displacement outside their own cell.
 float mmCrater(float2 p,float scale,float seed) {
     float2 cell=floor(p/scale),f=fract(p/scale)-.5;
+    // These factors have exact zero support; avoid all bowl/rim work there.
+    float edge=1.0-smoothstep(.34,.48,max(abs(f.x),abs(f.y)));
+    if(edge==0.0) return 0.0;
     float h=hash21(cell+seed);
+    float occupancy=smoothstep(.18,.35,h);
+    if(occupancy==0.0) return 0.0;
     float2 offset=.16*float2(sin(h*39.0),cos(h*71.0));
     float r=length(f-offset)/(.20+.12*h);
     float bowl=-.085*(1.0-smoothstep(.0,1.0,r));
     // Broad, eroded rims; compact support keeps adjacent cells continuous.
     float rim=.014*exp(-18.0*(r-1.0)*(r-1.0));
-    float edge=1.0-smoothstep(.34,.48,max(abs(f.x),abs(f.y)));
-    float occupancy=smoothstep(.18,.35,h);
     return scale*(bowl+rim)*edge*occupancy;
 }
 float mmGround(float2 p) {
@@ -115,10 +151,10 @@ float3 mmGroundNormal(float2 p,float eps) {
     float c=mmGround(p-float2(0,eps)),d=mmGround(p+float2(0,eps));
     return normalize(float3(a-b,2.0*eps,c-d));
 }
-float mmShadow(float3 p,float3 l,float t) {
+float mmShadow(float3 p,float3 l,thread const MMPose &pose) {
     float k=.018,shade=1.0;
     for(int i=0;i<28;i++) {
-        float d=mmAnimal(p+l*k,t).x;
+        float d=mmAnimal(p+l*k,pose).x;
         shade=min(shade,22.0*d/k);
         k+=clamp(d,.02,.25);
         if(d<.001 || k>3.3) break;
@@ -260,12 +296,16 @@ float3 shade(float2 p,float time,float2 pixel) {
     float3 center=mmCenter(t)+float3(-.12,.83,0);
     float3 oc=ro-center;float b=dot(oc,rd),disc=b*b-dot(oc,oc)+2.45;
     float hitT=1e20,mat=0;
+    // Sky and remote terrain need no animal pose or distance queries.
+    bool groundShadow=groundT<1e19 && length(ro+rd*groundT-center)<3.8;
+    MMPose pose;
+    if(disc>0.0 || groundShadow) pose=mmPreparePose(t);
     if(disc>0.0) {
         float begin=max(.0,-b-sqrt(disc)),end=min(groundT,-b+sqrt(disc));
         float dist=begin;
         for(int i=0;i<100;i++) {
             if(dist>end) break;
-            float2 d=mmAnimal(ro+rd*dist,t);
+            float2 d=mmAnimal(ro+rd*dist,pose);
             if(d.x<.0012) {hitT=dist;mat=d.y;break;}
             dist+=max(d.x*.78,.0006);
         }
@@ -280,17 +320,17 @@ float3 shade(float2 p,float time,float2 pixel) {
         float3 base=mix(float3(.22,.225,.23),float3(.43,.415,.385),patch)*(.84+.28*grain);
         base=mix(base,float3(.31,.31,.30),smoothstep(12.0,60.0,groundT));
         float shadow=1.0;
-        if(length(x-center)<3.8) shadow=mmShadow(x+n*.012,light,t);
+        if(groundShadow) shadow=mmShadow(x+n*.012,light,pose);
         float diffuse=max(dot(n,light),0.0);
         float relief=clamp(.65+3.0*(x.y-mmGround(x.xz+light.xz*.18)),.16,1.0);
         float contact=1.0-.50*exp(-dot((x.xz-mmCenter(t).xz)/float2(.70,.43),(x.xz-mmCenter(t).xz)/float2(.70,.43)));
         col=base*(float3(.016,.024,.040)*contact+float3(1.65,1.54,1.35)*diffuse*shadow*relief);
     } else if(hitT<1e19) {
         float3 x=ro+rd*hitT;float e=.0018;
-        float3 n=normalize(float3(mmAnimal(x+float3(e,0,0),t).x-mmAnimal(x-float3(e,0,0),t).x,
-            mmAnimal(x+float3(0,e,0),t).x-mmAnimal(x-float3(0,e,0),t).x,
-            mmAnimal(x+float3(0,0,e),t).x-mmAnimal(x-float3(0,0,e),t).x));
-        float3 q=mmLocal(x,t);
+        float3 n=normalize(float3(mmAnimal(x+float3(e,0,0),pose).x-mmAnimal(x-float3(e,0,0),pose).x,
+            mmAnimal(x+float3(0,e,0),pose).x-mmAnimal(x-float3(0,e,0),pose).x,
+            mmAnimal(x+float3(0,0,e),pose).x-mmAnimal(x-float3(0,0,e),pose).x));
+        float3 q=mmLocal(x,pose);
         float3 base=float3(.69,.73,.72);float rough=.30,metallic=.2;
         if(mat>1.5&&mat<2.5) {base=float3(.019,.027,.034);rough=.43;metallic=.4;}
         if(mat>2.5&&mat<3.5) {base=float3(.28,.34,.39);rough=.23;metallic=.85;}
@@ -306,8 +346,8 @@ float3 shade(float2 p,float time,float2 pixel) {
         float k=(rough+1.0)*(rough+1.0)/8.0;
         float geom=ndl/(ndl*(1.0-k)+k)*ndv/(ndv*(1.0-k)+k);
         float3 f0=mix(float3(.04),base,metallic),f=f0+(1.0-f0)*pow(1.0-vdh,5.0);
-        float shadow=mmShadow(x+n*.008,light,t);
-        float ao=clamp(mmAnimal(x+n*.08,t).x/.08,.25,1.0);
+        float shadow=mmShadow(x+n*.008,light,pose);
+        float ao=clamp(mmAnimal(x+n*.08,pose).x/.08,.25,1.0);
         col=(base*(1.0-metallic)*ndl*.8+f*distribution*geom/max(4.0*ndv,.01))*float3(2.8,2.6,2.3)*shadow;
         col+=base*float3(.036,.062,.09)*ao+f0*.10*pow(1.0-ndv,3.0);
         col+=float3(.12,.22,.30)*pow(max(dot(reflect(rd,n),normalize(float3(-.5,.6,1))),0.0),35.0)*metallic;

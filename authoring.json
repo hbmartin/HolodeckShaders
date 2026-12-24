@@ -154,7 +154,8 @@
     "shaders/moonbound-mischief/body.metal": [],
     "shaders/pup-rescue-bay/body.metal": [],
     "shaders/too-many-teddies/body.metal": [],
-    "shaders/bonk-boulevard/body.metal": []
+    "shaders/bonk-boulevard/body.metal": [],
+    "shaders/conway-reef/body.metal": []
   },
   "upstreamRequirements": {
     "ashima-webgl-noise": {

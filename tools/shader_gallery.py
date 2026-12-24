@@ -1248,15 +1248,21 @@ def card(metadata, shader_id, has_preview, revision):
 
 
 def page(index, cards):
-    collections = [("All", index["shaders"])]
-    collections.extend((collection["name"], collection["shaderIDs"])
+    """Show the newest scenes first. New scenes are appended to the index, and cards follow its order."""
+    position_by_id = {shader_id: position for position, shader_id in enumerate(index["shaders"])}
+
+    def newest_first(shader_ids):
+        return sorted(shader_ids, key=position_by_id.__getitem__, reverse=True)
+
+    collections = [("All", newest_first(index["shaders"]))]
+    collections.extend((collection["name"], newest_first(collection["shaderIDs"]))
                        for collection in index.get("collections", []))
     filters = "\n".join(
         f'        <button type="button" aria-pressed="{str(position == 0).lower()}" '
         f'data-shaders="{html.escape(" ".join(shader_ids), quote=True)}">{html.escape(name)}</button>'
         for position, (name, shader_ids) in enumerate(collections)
     )
-    card_markup = "\n".join(cards)
+    card_markup = "\n".join(reversed(cards))
     total = len(cards)
     count = f"{total} shader{'s' if total != 1 else ''}"
     return f"""<!doctype html>

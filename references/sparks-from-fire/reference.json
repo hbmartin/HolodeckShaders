@@ -1,5 +1,5 @@
 {
-  "adaptationNotes": "Original Shadertoy: https://www.shadertoy.com/view/wl2Gzc. Ported to shaders/ember-drift and snippets/ember-sparks: terminal blending removed, width-normalized coordinates converted to height units, uninitialized locals zeroed, output tonemapped. Attribution kept in the body header.",
+  "adaptationNotes": "Original Shadertoy: https://www.shadertoy.com/view/wl2Gzc. Ported to snippets/ember-sparks and the retired Ember Drift scene: terminal blending removed, width-normalized coordinates converted to height units, uninitialized locals zeroed, output tonemapped. Attribution kept in the recipe header.",
   "files": {
     "sparks-from-fire.glsl": "7ed7da77f8ffd64330fa1711d1082ac30b54b81b4c82f5d21d74e4acd2e8abae"
   },
@@ -23,7 +23,7 @@
     "fire particles",
     "smoke layers"
   ],
-  "summary": "Jan Mr\u00f3z's CC BY 3.0 rising embers and smoke (Shadertoy wl2Gzc) via the Ghostty adaptation; source of the ember-drift scene.",
+  "summary": "Jan Mr\u00f3z's CC BY 3.0 rising embers and smoke (Shadertoy wl2Gzc) via the Ghostty adaptation; source of the ember-sparks snippet.",
   "tags": [
     "fire",
     "sparks",

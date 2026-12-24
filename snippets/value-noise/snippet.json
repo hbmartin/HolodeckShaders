@@ -7,8 +7,7 @@
     "attribution": "Original Holodeck noise composition using the canonical David Hoskins hash (https://www.shadertoy.com/view/4djSRW), see references/hoskins-hash",
     "license": "Original Holodeck composition; hash MIT (Copyright (c) 2014 David Hoskins)",
     "shaderIDs": [
-      "aurora",
-      "starfield"
+      "aurora"
     ]
   },
   "requiredShared": [

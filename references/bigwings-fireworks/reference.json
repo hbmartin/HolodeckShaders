@@ -1,5 +1,5 @@
 {
-  "adaptationNotes": "Metadata only: non-commercial share-alike source. Original: https://www.shadertoy.com/view/lscGRl. Adapted to shaders/fireworks with fewer particles, y-up gravity, NaN guards, tonemapping and a night sky; the adaptation carries CC BY-NC-SA 3.0.",
+  "adaptationNotes": "Metadata only: non-commercial share-alike source. Original: https://www.shadertoy.com/view/lscGRl. Adapted to the retired Fireworks scene with fewer particles, y-up gravity, NaN guards, tonemapping and a night sky; the adaptation carried CC BY-NC-SA 3.0.",
   "files": {},
   "id": "bigwings-fireworks",
   "language": "GLSL (Ghostty/Shadertoy)",
@@ -19,7 +19,7 @@
     "firework bursts",
     "particle explosions"
   ],
-  "summary": "Martijn Steinrucken's 2015 fireworks (Shadertoy lscGRl, CC BY-NC-SA 3.0) via Ghostty; adapted as fireworks.",
+  "summary": "Martijn Steinrucken's 2015 fireworks (Shadertoy lscGRl, CC BY-NC-SA 3.0) via Ghostty; adapted as the retired Fireworks scene.",
   "tags": [
     "fireworks",
     "particles",

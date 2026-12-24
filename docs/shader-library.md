@@ -50,7 +50,7 @@ Add references manually:
 
 Originals remain unchanged; adapt into a separate shader or snippet. Legacy `origin.importedFrom` values remain ignored without rewriting metadata. Validation requires no Git checkout.
 
-The eight original canonical shaders under `shaders/` have no separate originals in `references/`. Later scenes adapted from external work link their provenance through `metadata.reuse.references`.
+The original canonical shaders under `shaders/` (Plasma, Aurora, Waves and Kaleidoscope) have no separate originals in `references/`. Later scenes adapted from external work link their provenance through `metadata.reuse.references`.
 
 ## Licensing
 

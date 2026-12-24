@@ -24,19 +24,9 @@
     "sourceSha256": "d15657c84afdb0acdfdbe0af44448884d8fb890ac05e3f6ddbabbfa891969568",
     "timeSeconds": 8.0
   },
-  "brushed-gold": {
-    "previewSha256": "8d80778bee1130c6627c0a7e47b151ea52b0e4c6459189b3b1cefb97ab337f39",
-    "sourceSha256": "c02ea6cfebd35a04a87502c21ffa881393ee9acff48cd84e79a7a3c83de9cdec",
-    "timeSeconds": 3
-  },
   "butter-pug-bedroom": {
     "previewSha256": "44e0a0f63028222392a1d710c766e922e5b327e6998efae5fd8df6191f279792",
     "sourceSha256": "fc749812dd8fc80484cda1a5e02e626d21e4d244b91e8ea016582fa627e326ff",
-    "timeSeconds": 3
-  },
-  "chrome": {
-    "previewSha256": "fe95d3d50868bb686a8f3c51565e73571ab8c97e40444597c50ce08e3f93fbf4",
-    "sourceSha256": "3147a33c80d3972de5f6bfa1bf4c8c6c9793c7689005127f1d3019c6c89d55ab",
     "timeSeconds": 3
   },
   "conway-reef": {
@@ -49,20 +39,10 @@
     "sourceSha256": "45aec194ad45e2f55d4c1eaf853c75f0502de2fdd90bd8a6eea209aa400d10a9",
     "timeSeconds": 3
   },
-  "ember-drift": {
-    "previewSha256": "dd362281b9748a0e4e3cfe732f8e37fb8f22047abab4ff5b4c7804320549026c",
-    "sourceSha256": "79ddc6401412ee63346bbcbd946edbe9f2645bb0bb648f7d09879b92e4715253",
-    "timeSeconds": 3
-  },
   "evening-and-morning": {
     "previewSha256": "1e3de10893c1a238e4175e726b7520c10f451e7861a72028b2c026e8565714b1",
     "sourceSha256": "9e84b08c2c5d1ee9595c5ccddd56c4beb019dc5d58fc3a10bab0e25f70a6cc1f",
     "timeSeconds": 3
-  },
-  "fireworks": {
-    "previewSha256": "2ed767af43696504c8c91a09ae6f5687f2eaa506fb89a58eff42f2034da8ee59",
-    "sourceSha256": "b3f6809468a957612ba03f2b941c801c43566d34590b07bd05a862c6f3d92017",
-    "timeSeconds": 5.0
   },
   "force-shield": {
     "previewSha256": "eaef6bba28ea78edb0d934ecd28342feaab45c011f55f886c66fa842933271d2",
@@ -89,11 +69,6 @@
     "sourceSha256": "1b718b2b467288727711c0bfbc6c528479a287ef2b4108155de78863d1479e02",
     "timeSeconds": 3
   },
-  "iridescent": {
-    "previewSha256": "98662b678b9af8c4a03417968f7f9a9ec7570eafcb0bec95ce68b060122f27d3",
-    "sourceSha256": "62a0a7c0878c228dae9cea8bfe050ce59f0f1bb78d74587beddab2034673eb20",
-    "timeSeconds": 3
-  },
   "kaleidoscope": {
     "previewSha256": "dc5421b08574ce2ded71ee4e91fcd0609f0f6b634ba43a021ef33f5fcde0efc0",
     "sourceSha256": "4507168d3e1b34b1ba01870ae14b6443ba0f025f8cff655b04cd6ee1d0e529e4",
@@ -107,11 +82,6 @@
   "launch-operations": {
     "previewSha256": "aab12ff1f7348ea736cf20f16cb28bc9f138ff163e650f6b73bac64d62d8776c",
     "sourceSha256": "9e7553f5a9518f715e50e51a9058769e4a7081292296b1bbe29aaecb9cecad5f",
-    "timeSeconds": 3
-  },
-  "light-grid": {
-    "previewSha256": "c14439efee7401294ebc62161ee170ef4d80e889347afd99a1daa7c8aa8d5e93",
-    "sourceSha256": "0bec1a50a44ca4a9603ef59fb32be0cfcf1c24072b8dc2a40f5cc787bdb94ff7",
     "timeSeconds": 3
   },
   "matrix-corridor": {
@@ -177,16 +147,6 @@
   "side-view-of-the-ocean": {
     "previewSha256": "d88e4c57c01fc866574e570af97e03008b05a251463fe74d96c13517cac6fb09",
     "sourceSha256": "f45b3d87e0d6dd7b764f92656a013b4801d01d8e7176452f43dd3b75da5cb936",
-    "timeSeconds": 3
-  },
-  "sonar-pulse": {
-    "previewSha256": "38b6fda53eb23beb243f087a027fd8fa841ce68b1a4cc3dd4f7448ad765b66df",
-    "sourceSha256": "242b63c6e85c81ee11ba9d8bb4ae32c60e7e43fa3a8f7737fd7a87bdf3aa857d",
-    "timeSeconds": 3
-  },
-  "starfield": {
-    "previewSha256": "b9839aa49b4bc73210e3c7a9b6f7117c26d6eac3c2eeb4b88310ab465f18ba9d",
-    "sourceSha256": "0eabd2fe94c75ccd99644a4323feee6a7c0285bf1af8800201025e1f1beae6d3",
     "timeSeconds": 3
   },
   "sunlit-shallows": {

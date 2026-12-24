@@ -7,8 +7,7 @@
       "shaderIDs": [
         "aurora",
         "waves",
-        "kaleidoscope",
-        "chrome"
+        "kaleidoscope"
       ]
     },
     {
@@ -17,10 +16,7 @@
       "name": "Atmospheric",
       "shaderIDs": [
         "aurora",
-        "starfield",
-        "ember-drift",
         "sunlit-shallows",
-        "fireworks",
         "side-view-of-the-ocean",
         "mutara-veil",
         "prismatic-meadow",
@@ -43,24 +39,12 @@
         "waves",
         "kaleidoscope",
         "apollonian-twist",
-        "light-grid",
-        "sonar-pulse",
         "dramamine-sunset",
         "evening-and-morning",
         "green-caresses",
         "orange-flow",
         "side-view-of-the-ocean",
         "a-word-takes-shape"
-      ]
-    },
-    {
-      "description": "Metal finishes under moving studio lights.",
-      "id": "materials",
-      "name": "Materials",
-      "shaderIDs": [
-        "chrome",
-        "brushed-gold",
-        "iridescent"
       ]
     },
     {
@@ -98,20 +82,12 @@
     "aurora",
     "waves",
     "kaleidoscope",
-    "starfield",
-    "chrome",
-    "brushed-gold",
-    "iridescent",
     "force-shield",
     "holodeck-grid",
     "warp-speed",
     "matrix-corridor",
     "apollonian-twist",
-    "light-grid",
-    "sonar-pulse",
-    "ember-drift",
     "sunlit-shallows",
-    "fireworks",
     "dramamine-sunset",
     "evening-and-morning",
     "green-caresses",

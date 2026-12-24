@@ -12,7 +12,7 @@
       0.22
     ]
   ],
-  "description": "Dawn in the Sonoran Desert. Stars and a crescent moon fade over layered purple ranges, high cloud catches fire from below, and the sun climbs out of a saddle behind backlit saguaros, an ocotillo and a clump of prickly pear. Birds cross the sky and mist drifts in the valleys while the desert floor warms from violet to gold. The saguaros wear colorful knitted mittens on their arms and tan cowboy hats with curled brims.",
+  "description": "Dawn in the Sonoran Desert, kept in step with the local sun. Stars and a crescent moon fade over layered purple ranges, high cloud catches fire from below, and the sun climbs out of a saddle behind backlit saguaros, an ocotillo and a clump of prickly pear. Its edge reaches the ridge at your sunrise, it rides high through the day and sinks back into the saddle at sunset, and after dusk the desert turns moonlit blue under the stars. Birds cross the sky and mist drifts in the valleys while the desert floor warms from violet to gold. The saguaros wear colorful knitted mittens on their arms and tan cowboy hats with curled brims. Players without local sun data loop a four-minute dawn.",
   "discovery": {
     "moods": [
       "calm"
@@ -21,6 +21,9 @@
     "tags": [
       "desert",
       "sunrise",
+      "sunset",
+      "sun",
+      "night",
       "arizona",
       "saguaro",
       "cactus",

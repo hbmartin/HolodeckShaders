@@ -37,7 +37,7 @@ The player prefers the environment entry point, then the input entry point, then
 
 Apple TV asks for location when an environment scene first plays. Without a fix, it uses the representative city for the time zone, as Mac playback always does. The player supplies solar angles and keeps coordinates private. Allow for minute-sized steps in solar updates.
 
-Offscreen rendering uses a fixed spring afternoon at 16:00 with values `{57600, 0.25, 0.39, 4.36}`. Use these for a matching fallback. After native preflight, test other conditions with the updated tool's direct render command on an assembled source. For example, from the library root:
+Offscreen rendering uses a fixed spring afternoon at 16:00 with values `{57600, 0.25, 0.39, 4.36}`. Use these for a matching fallback. [Saguaro Sunrise](../shaders/saguaro-sunrise/body.metal) keeps its timed dawn loop in `shade` instead, so older players still see the sun rise. After native preflight, test other conditions with the updated tool's direct render command on an assembled source. For example, from the library root:
 
 ```sh
 mkdir -p .cache/library

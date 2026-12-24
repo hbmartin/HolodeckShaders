@@ -36,6 +36,7 @@
     "shaders/rift-run/body.metal": [],
     "shaders/saguaro-sunrise/body.metal": [],
     "shaders/side-view-of-the-ocean/body.metal": [],
+    "shaders/solar-inlet/body.metal": [],
     "shaders/sunlit-shallows/body.metal": [
       "swiftshaders",
       "hoskins-hash"

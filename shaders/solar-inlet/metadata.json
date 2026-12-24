@@ -1,0 +1,43 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.03,
+      0.22,
+      0.28
+    ],
+    [
+      1.0,
+      0.65,
+      0.26
+    ]
+  ],
+  "description": "A linen sail crosses a sheltered lake as the local sun moves behind the ridges. Press Play/Pause to send a ripple across the water.",
+  "discovery": {
+    "moods": [
+      "calm",
+      "dreamy"
+    ],
+    "motion": "slow",
+    "tags": [
+      "mountains",
+      "water",
+      "sun",
+      "season",
+      "sailing",
+      "interactive"
+    ]
+  },
+  "id": "solar-inlet",
+  "name": "Solar Inlet",
+  "reuse": {
+    "references": [],
+    "snippets": [
+      "value-noise"
+    ]
+  },
+  "shared": [
+    "common",
+    "fragment"
+  ]
+}

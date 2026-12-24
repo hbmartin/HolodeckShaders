@@ -12,7 +12,7 @@
       0.22
     ]
   ],
-  "description": "Dawn in the Sonoran Desert. Stars and a crescent moon fade over layered purple ranges, high cloud catches fire from below, and the sun climbs out of a saddle behind backlit saguaros, an ocotillo and a clump of prickly pear. Birds cross the sky and mist drifts in the valleys while the desert floor warms from violet to gold.",
+  "description": "Dawn in the Sonoran Desert. Stars and a crescent moon fade over layered purple ranges, high cloud catches fire from below, and the sun climbs out of a saddle behind backlit saguaros, an ocotillo and a clump of prickly pear. Birds cross the sky and mist drifts in the valleys while the desert floor warms from violet to gold. The saguaros wear colorful knitted mittens on their arms and tan cowboy hats with curled brims.",
   "discovery": {
     "moods": [
       "calm"
@@ -28,7 +28,10 @@
       "southwest",
       "landscape",
       "mountains",
-      "dawn"
+      "dawn",
+      "mittens",
+      "cowboy-hats",
+      "whimsical"
     ]
   },
   "id": "saguaro-sunrise",

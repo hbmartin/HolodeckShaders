@@ -4,6 +4,7 @@
 // high cloud catches the light from below, and the sun climbs out of a saddle
 // behind backlit saguaros, an ocotillo and a prickly pear. One dawn lasts 240
 // seconds and dissolves into the next; playback opens on the sun's first edge.
+// Saguaros wear knitted mittens and tan cowboy hats, drawn analytically.
 // Colours are authored display-referred and converted to linear at the end.
 
 constant float ssLoop = 240.0;     // seconds from one dawn to the next
@@ -248,11 +249,71 @@ static float3 ssBacklit(float3 col, float4 f, float aa, float3 body, float3 glow
     return ssScreen(col, ssEmber(glow, lit) * lit);
 }
 
+// Original procedural wardrobe: rounded wool mittens with inward thumbs,
+// ribbed cuffs, and felt cowboy hats with pinched crowns and curled brims.
+static float ssWardrobeEllipse(float2 p, float2 radii) {
+    return (length(p / radii) - 1.0) * min(radii.x, radii.y);
+}
+
+static float3 ssMitten(float3 col, float2 q, float2 tip, float side, float aa,
+                       float3 wool, float3 glow) {
+    float2 m = q - tip;
+    m.x *= side; // thumbs point toward the trunk
+    if (abs(m.x) > 0.10 || abs(m.y) > 0.11) return col;
+    float palm = ssWardrobeEllipse(m - float2(0.0, -0.005), float2(0.050, 0.069));
+    float thumb = length(ssSegOff(m, float2(-0.031, -0.037), float2(-0.065, -0.012))) - 0.023;
+    float d = min(palm, thumb);
+    float knit = 0.94 + 0.06 * cos(m.x * 650.0 + 1.7 * sin(m.y * 460.0));
+    float edge = exp(-abs(d) / 0.008);
+    float3 fabric = wool * knit * (0.78 + 0.22 * smoothstep(-0.05, 0.04, m.x));
+    fabric = ssScreen(fabric, glow * edge * 0.28);
+    col = mix(col, fabric, ssFill(d, aa));
+    float cuff = max(abs(m.x) - 0.052, abs(m.y + 0.058) - 0.017);
+    float ribs = 0.80 + 0.20 * cos(m.x * 570.0);
+    return mix(col, mix(wool, float3(0.92, 0.81, 0.62), 0.72) * ribs, ssFill(cuff, aa));
+}
+
+static float3 ssCowboyHat(float3 col, float2 q, float aa, float tilt, float3 glow) {
+    float2 h = ssTurn(q - float2(0.0, 0.986), tilt);
+    if (abs(h.x) > 0.19 || h.y < -0.055 || h.y > 0.16) return col;
+    // Crown narrows upward; the low centre makes a classic cattleman crease.
+    float top = 0.126 - 0.024 * exp(-h.x * h.x / 0.0007);
+    float crown = max(abs(h.x) - (0.079 - 0.16 * max(h.y, 0.0)), max(-0.007 - h.y, h.y - top));
+    float brimY = 0.006 + 0.031 * pow(abs(h.x) / 0.17, 2.0);
+    float brim = ssWardrobeEllipse(float2(h.x, h.y - brimY), float2(0.175, 0.019));
+    float3 felt = float3(0.57, 0.33, 0.15) * (0.85 + 0.15 * cos(h.x * 22.0));
+    float creaseX = (abs(h.x) - 0.037) / 0.008;
+    float crease = exp(-creaseX * creaseX) * smoothstep(0.035, 0.10, h.y);
+    felt *= 1.0 - 0.22 * crease;
+    float band = ssFill(abs(h.y - 0.025) - 0.010, aa);
+    felt = mix(felt, float3(0.20, 0.085, 0.037), band);
+    felt = ssScreen(felt, glow * 0.28 * exp(-abs(crown) / 0.006));
+    col = mix(col, felt, ssFill(crown, aa));
+    float3 brimColor = ssScreen(float3(0.66, 0.42, 0.21), glow * 0.30 * exp(-abs(brim) / 0.005));
+    return mix(col, brimColor, ssFill(brim, aa));
+}
+
+// Use the same seeds and arm slots as ssSaguaro, keeping each mitten attached.
+static float3 ssDressSaguaro(float3 col, float2 q, float seed, float arms, float aa, float3 glow) {
+    for (int i = 0; i < 4; ++i) {
+        float h = hash21(float2(seed, float(i) * 7.0 + 3.0));
+        if (h >= arms) continue;
+        float u = h / arms, a = fract(u * 17.31), b = fract(u * 53.7);
+        bool high = i >= 2;
+        float side = (i == 0 || i == 3) ? 1.0 : -1.0;
+        float ya = high ? mix(0.50, 0.66, a) : mix(0.27, 0.45, a);
+        float reach = high ? mix(0.100, 0.118, b) : mix(0.20, 0.27, b);
+        float top = min(ya + mix(0.10, 0.40, u), 0.90);
+        col = ssMitten(col, q, float2(side * reach, top), side, aa, float3(0.66, 0.16, 0.12), glow);
+    }
+    return ssCowboyHat(col, q, aa, 0.08 * sin(seed), glow);
+}
+
 // One row of hashed saguaros, composited over col. Plants stand between base
 // and base + band and shrink with distance.
 static float3 ssRow(float3 col, float2 p, float aa, float base, float band, float spacing, float2 tall, float row,
                     float3 body, float3 glow, float2 toSun, float pleats) {
-    if (p.y < base - 0.3 * tall.y || p.y > base + band + 1.06 * tall.y) return col;
+    if (p.y < base - 0.3 * tall.y || p.y > base + band + 1.18 * tall.y) return col;
     float id = floor(p.x / spacing);
     float h1 = hash21(float2(id, row * 17.0 + 1.0)), h2 = hash21(float2(id + 57.0, row * 17.0 + 2.0));
     float h3 = hash21(float2(id + 91.0, row * 17.0 + 3.0));
@@ -261,9 +322,10 @@ static float3 ssRow(float3 col, float2 p, float aa, float base, float band, floa
     float cx = (id + 0.5) * spacing + (2.0 * h1 - 1.0) * max(0.5 * spacing - 0.32 * size, 0.0);
     float2 q = float2(p.x - cx, p.y - base - band * back) / size;
     q.y /= mix(0.45, 1.0, smoothstep(0.0, 0.45, h2));     // young plants are stout, armless spears
-    if (h3 < 0.22 || q.y > 1.06 || abs(q.x) > 0.34) return col;
+    if (h3 < 0.22 || q.y > 1.18 || abs(q.x) > 0.38) return col;
     float4 f = ssSaguaro(q, id + row * 100.0, 0.85 * smoothstep(0.15, 0.60, h2));
-    return ssBacklit(col, f, aa / size, body, glow, toSun, pleats);
+    col = ssBacklit(col, f, aa / size, body, glow, toSun, pleats);
+    return ssDressSaguaro(col, q, id + row * 100.0, 0.85 * smoothstep(0.15, 0.60, h2), aa / size, glow);
 }
 
 // A clump of prickly pear about one unit tall, rooted at the origin.
@@ -462,20 +524,27 @@ static float3 ssScene(float2 p, float tau, float halfWidth, float px) {
 
     float size = 0.68 * fit;
     float2 q = (p - float2(-0.60 * wide, -0.455)) / size;
-    if (abs(q.x) < 0.36 && q.y < 1.06) {
+    if (abs(q.x) < 0.38 && q.y < 1.18) {
         float4 f = ssTrunk(q);
         f = ssArm(f, q, -1.0, 0.43, 0.215, 0.80, 0.036);
         f = ssArm(f, q, 1.0, 0.54, 0.175, 0.76, 0.036);
         f = ssArm(f, q, 1.0, 0.27, 0.135, 0.455, 0.034);
         col = ssBacklit(col, f, aa / size, body, rimLight, toSun, 0.6);
+        col = ssMitten(col, q, float2(-0.215, 0.80), -1.0, aa / size, float3(0.76, 0.17, 0.13), rimLight);
+        col = ssMitten(col, q, float2(0.175, 0.76), 1.0, aa / size, float3(0.76, 0.17, 0.13), rimLight);
+        col = ssMitten(col, q, float2(0.135, 0.455), 1.0, aa / size, float3(0.76, 0.17, 0.13), rimLight);
+        col = ssCowboyHat(col, q, aa / size, -0.10, rimLight);
     }
     size = 0.54 * fit;
     q = (p - float2(0.68 * wide, -0.465)) / size;
-    if (abs(q.x) < 0.36 && q.y < 1.06) {
+    if (abs(q.x) < 0.38 && q.y < 1.18) {
         float4 f = ssTrunk(q);
         f = ssArm(f, q, 1.0, 0.37, 0.205, 0.70, 0.036);
         f = ssArm(f, q, -1.0, 0.50, 0.165, 0.83, 0.036);
         col = ssBacklit(col, f, aa / size, body, rimLight, toSun, 0.6);
+        col = ssMitten(col, q, float2(0.205, 0.70), 1.0, aa / size, float3(0.12, 0.48, 0.48), rimLight);
+        col = ssMitten(col, q, float2(-0.165, 0.83), -1.0, aa / size, float3(0.12, 0.48, 0.48), rimLight);
+        col = ssCowboyHat(col, q, aa / size, 0.12, rimLight);
     }
     size = 0.42 * fit;
     float3 bloom = mix(ink, float3(0.930, 0.230, 0.130), 0.15 + 0.75 * shine);

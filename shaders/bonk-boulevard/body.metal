@@ -74,7 +74,7 @@ struct BBPose {
 };
 // Toy car: pos is the pivot, ax/ay/az are its forward, up and side axes.
 struct BBCar {
-    float3 pos, ax, ay, az, scale, paint;
+    float3 pos, ax, ay, az, scale, paint, mid;
     float pivot, glow;
 };
 struct BBScene {
@@ -186,13 +186,13 @@ static void bbPreparePose(float t, thread BBPose &m) {
     m.root = float3(rootX, 0.0, 0.0);
     m.hip = float3(0.24*stride*sin(bbPi*s), hipY, 0.0);
     m.bound = float3(rootX + 0.9*crouch, 0.5*hipY + 2.1, 0.0);
-    m.yaw = bbSinCos(0.20*walk + 0.10*stride*cos(bbPi*s) + 0.30*daze + 0.62*laugh + 0.12*crouch + 0.25*idle);
-    m.pitch = bbSinCos(0.07*walk + 0.05*thud - 0.30*recoil*cos(6.5*u) + laugh*(-0.20 + 0.06*ha*phrase) + 0.72*crouch);
+    m.yaw = bbSinCos(0.20*walk + 0.10*stride*cos(bbPi*s) + 0.30*daze + 0.62*laugh + 0.40*crouch + 0.25*idle);
+    m.pitch = bbSinCos(0.07*walk + 0.05*thud - 0.30*recoil*cos(6.5*u) + laugh*(-0.20 + 0.06*ha*phrase) + 0.62*crouch);
     m.roll = bbSinCos(-0.06*stride*sin(bbPi*s) + 0.07*daze*sin(4.6*u) + 0.03*laugh*sin(1.9*lt));
-    m.squash = 1.0 - 0.07*thud - hit*0.09*exp(-9.0*since) + hit*0.05*exp(-3.5*since)*sin(13.0*since) + 0.05*haUp;
+    m.squash = 1.0 - 0.07*thud - 0.07*crouch - hit*0.09*exp(-9.0*since) + hit*0.05*exp(-3.5*since)*sin(13.0*since) + 0.05*haUp;
     m.bulge = sqrt(m.squash);
-    m.headYaw = bbSinCos(walk*(0.24 + 0.10*sin(bbTau*t/3.3)) + 0.45*daze + 0.50*laugh + 0.40*crouch + 0.35*idle);
-    m.headPitch = bbSinCos(walk*(0.05*sin(bbTau*s + 0.8) - 0.02) - 0.60*recoil*cos(7.5*u) - laugh*(0.36 + 0.10*haUp) - 0.62*crouch);
+    m.headYaw = bbSinCos(walk*(0.24 + 0.10*sin(bbTau*t/3.3)) + 0.45*daze + 0.50*laugh + 0.62*crouch + 0.35*idle);
+    m.headPitch = bbSinCos(walk*(0.05*sin(bbTau*s + 0.8) - 0.02) - 0.60*recoil*cos(7.5*u) - laugh*(0.36 + 0.10*haUp) - 0.40*crouch);
     m.headRoll = bbSinCos(0.16*daze*sin(5.2*u) + 0.05*laugh*sin(2.3*lt));
     float surprise = hit*exp(-4.0*since);
     m.mouth = clamp(0.16*walk + 0.5*surprise + 0.05*daze + laugh*(0.62 + 0.38*phrase*(0.5 + 0.5*ha)) + 0.10*crouch + 0.12*idle, 0.0, 1.0);
@@ -219,7 +219,7 @@ static void bbPreparePose(float t, thread BBPose &m) {
         bbSolveLimb(float3(side*1.5, 2.3, 0.0), reach, pole, 1.45, 1.40, m.elbow[i]);
         m.wrist[i] = reach;
         m.handDir[i] = normalize(reach - m.elbow[i]);
-        m.handSide[i] = normalize(cross(m.handDir[i], float3(side, 0.0, 0.0)));
+        m.handSide[i] = normalize(cross(m.handDir[i], float3(side, 0.0, 0.0)) + float3(0.0, 1e-4, 0.0));
         float3 ankle = float3(side*0.95, 0.40 + foot[i].y, foot[i].x - rootX);
         bbSolveLimb(m.hip + float3(side*0.95, 0.0, 0.0), ankle, float3(side*0.25, 0.0, 1.0), 1.18, 1.14, m.knee[i]);
         m.ankle[i] = ankle;
@@ -228,7 +228,8 @@ static void bbPreparePose(float t, thread BBPose &m) {
 
 // Distance and part id. 1 torso, 2 head, 3-8 arms and hands, 9-14 legs and
 // feet (all fur); 20 ivory, 21/22 eyes, 23 nose, 24 mouth, 25 tongue, 26 brow.
-static float2 bbMonster(float3 p, thread const BBPose &m) {
+// fine adds fingers, toes, claws and the face; shadows and occlusion skip it.
+static float2 bbMonster(float3 p, thread const BBPose &m, bool fine) {
     float3 q = bbRootSpace(p, m);
     float3 u = bbTorsoSpace(q, m);
     float d = bbEll(u - float3(0.0, 0.95, 0.15), float3(1.75, 1.60, 1.55));
@@ -241,24 +242,32 @@ static float2 bbMonster(float3 p, thread const BBPose &m) {
         float shin = bbCap(q, m.knee[i], m.ankle[i], 0.60, 0.50);
         float3 f = q - m.ankle[i];
         float foot = bbEll(f - float3(0.0, -0.04, 0.40), float3(0.62, 0.34, 0.92));
-        float toes = min(length(f - float3(0.0, -0.13, 1.24)) - 0.26,
-                         length(float3(abs(f.x) - 0.42, f.y + 0.14, f.z - 1.06)) - 0.24);
-        foot = bbSmin(foot, toes, 0.12);
+        if (fine && foot < 0.9) {
+            float toes = min(length(f - float3(0.0, -0.13, 1.24)) - 0.26,
+                             length(float3(abs(f.x) - 0.42, f.y + 0.14, f.z - 1.06)) - 0.24);
+            foot = bbSmin(foot, toes, 0.12);
+            ivory = min(ivory, min(bbEll(f - float3(0.0, -0.20, 1.50), float3(0.12, 0.10, 0.17)),
+                                   bbEll(float3(abs(f.x) - 0.45, f.y + 0.21, f.z - 1.30), float3(0.12, 0.10, 0.17))));
+        } else if (fine) {
+            foot -= 0.45;
+        }
         if (thigh < d) id = 9.0 + 2.0*fi;
         d = bbSmin(d, thigh, 0.35);
         if (shin < d) id = 10.0 + 2.0*fi;
         d = bbSmin(d, shin, 0.25);
         if (foot < d) id = 13.0 + fi;
         d = bbSmin(d, foot, 0.2);
-        ivory = min(ivory, min(bbEll(f - float3(0.0, -0.20, 1.50), float3(0.12, 0.10, 0.17)),
-                               bbEll(float3(abs(f.x) - 0.45, f.y + 0.21, f.z - 1.30), float3(0.12, 0.10, 0.17))));
         float upper = bbCap(u, float3(side*1.5, 2.3, 0.0), m.elbow[i], 0.58, 0.47);
         float fore = bbCap(u, m.elbow[i], m.wrist[i], 0.45, 0.56);
         float3 palm = m.wrist[i] + m.handDir[i]*0.32;
         float hand = length(u - palm) - 0.55;
-        for (int j = 0; j < 3; j++) {
-            float3 tip = palm + m.handDir[i]*0.68 + m.handSide[i]*(float(j) - 1.0)*0.36;
-            hand = bbSmin(hand, bbCap(u, palm, tip, 0.22, 0.17), 0.1);
+        if (fine && hand < 0.9) {
+            for (int j = 0; j < 3; j++) {
+                float3 tip = palm + m.handDir[i]*0.68 + m.handSide[i]*(float(j) - 1.0)*0.36;
+                hand = bbSmin(hand, bbCap(u, palm, tip, 0.22, 0.17), 0.1);
+            }
+        } else if (fine) {
+            hand -= 0.35;
         }
         if (upper < d) id = 3.0 + 2.0*fi;
         d = bbSmin(d, upper, 0.35);
@@ -272,7 +281,7 @@ static float2 bbMonster(float3 p, thread const BBPose &m) {
     head = bbSmin(head, bbEll(e - float3(0.0, 0.10 - 0.30*m.mouth, 0.52), float3(1.16, 0.74 + 0.12*m.mouth, 0.98)), 0.3);
     if (head < d) id = 2.0;
     d = bbSmin(d, head, 0.45);
-    if (head < 1.3) {
+    if (fine && head < 1.3) {
         // The mouth is carved only where the head is, never into the chest.
         float3 c = e - float3(0.0, m.mouthY, 1.22);
         c.y -= m.smile*c.x*c.x;
@@ -299,7 +308,7 @@ static float2 bbMonster(float3 p, thread const BBPose &m) {
             float row = m.mouthY + m.mouthH - 0.10 + m.smile*e.x*e.x;
             ivory = min(ivory, bbBox(float3(e.x, e.y - row, e.z - 1.36), float3(0.50*m.mouthW, 0.11*open, 0.07), 0.05));
         }
-    } else {
+    } else if (fine) {
         d = min(d, head - 0.6);
     }
     if (ivory < d) { d = ivory; id = 20.0; }
@@ -347,16 +356,21 @@ static float bbBridge(float3 p, float jolt) {
 
 // Whole solid scene: distance and id (monster ids, 40 bridge, 50+ cars).
 // fur receives the monster's own distance for the silhouette fringe.
-static float2 bbMap(float3 p, thread const BBScene &sc, thread float &fur) {
+static float2 bbMap(float3 p, thread const BBScene &sc, bool fine, thread float &fur) {
     float2 res = float2(bbBridge(p, sc.jolt), 40.0);
+    float clear = 1e9;
     for (int i = 0; i < 5; i++) {
+        float3 v = p - sc.car[i].mid;
+        float r2 = dot(v, v);
+        if (r2 > 12.0) { clear = min(clear, r2); continue; }
         float d = bbCarDist(p, sc.car[i]);
         if (d < res.x) res = float2(d, 50.0 + float(i));
     }
+    res.x = min(res.x, sqrt(clear) - 2.95);
     float e = length((p - sc.m.bound)/float3(3.6, 4.0, 3.6));
     fur = 1e9;
     if (e < 1.12) {
-        float2 m = bbMonster(p, sc.m);
+        float2 m = bbMonster(p, sc.m, fine);
         fur = m.x;
         if (m.x < res.x) res = m;
     } else {
@@ -367,34 +381,39 @@ static float2 bbMap(float3 p, thread const BBScene &sc, thread float &fur) {
 static float3 bbNormal(float3 x, float eps, thread const BBScene &sc) {
     float fur;
     float2 k = float2(1.0, -1.0);
-    return normalize(k.xyy*bbMap(x + k.xyy*eps, sc, fur).x + k.yyx*bbMap(x + k.yyx*eps, sc, fur).x
-                   + k.yxy*bbMap(x + k.yxy*eps, sc, fur).x + k.xxx*bbMap(x + k.xxx*eps, sc, fur).x);
+    return normalize(k.xyy*bbMap(x + k.xyy*eps, sc, true, fur).x + k.yyx*bbMap(x + k.yyx*eps, sc, true, fur).x
+                   + k.yxy*bbMap(x + k.yxy*eps, sc, true, fur).x + k.xxx*bbMap(x + k.xxx*eps, sc, true, fur).x);
 }
-static float3 bbMonsterNormal(float3 x, thread const BBPose &m) {
+static float3 bbMonsterNormal(float3 x, float eps, thread const BBPose &m, thread float &id) {
     float2 k = float2(1.0, -1.0);
-    float eps = 0.01;
-    return normalize(k.xyy*bbMonster(x + k.xyy*eps, m).x + k.yyx*bbMonster(x + k.yyx*eps, m).x
-                   + k.yxy*bbMonster(x + k.yxy*eps, m).x + k.xxx*bbMonster(x + k.xxx*eps, m).x);
+    float2 last = bbMonster(x + k.xxx*eps, m, true);
+    id = last.y;
+    return normalize(k.xyy*bbMonster(x + k.xyy*eps, m, true).x + k.yyx*bbMonster(x + k.yyx*eps, m, true).x
+                   + k.yxy*bbMonster(x + k.yxy*eps, m, true).x + k.xxx*last.x);
 }
-static float bbShadow(float3 x, thread const BBScene &sc) {
+// Soft sun shadow. clearance receives the distance to the nearest solid at
+// the start of the ray, which doubles as cheap contact occlusion.
+static float bbShadow(float3 x, thread const BBScene &sc, thread float &clearance) {
     float res = 1.0, tt = 0.1;
-    for (int i = 0; i < 30; i++) {
+    clearance = 1e9;
+    for (int i = 0; i < 22; i++) {
         float3 p = x + bbSun*tt;
         if (p.y > 9.2) break;
         float fur;
-        float d = bbMap(p, sc, fur).x;
+        float d = bbMap(p, sc, false, fur).x;
+        if (i == 0) clearance = d;
         res = min(res, 7.0*d/tt);
         if (res < 0.01) break;
-        tt += clamp(d, 0.07, 4.0);
+        tt += clamp(d, 0.1, 4.0);
     }
     res = clamp(res, 0.0, 1.0);
     return res*res*(3.0 - 2.0*res);
 }
 static float bbOcclusion(float3 x, float3 n, thread const BBScene &sc) {
     float fur, occ = 0.0;
-    occ += (0.15 - bbMap(x + n*0.15, sc, fur).x)*2.2;
-    occ += (0.45 - bbMap(x + n*0.45, sc, fur).x)*0.9;
-    occ += (1.00 - bbMap(x + n*1.00, sc, fur).x)*0.3;
+    occ += (0.15 - bbMap(x + n*0.15, sc, false, fur).x)*2.2;
+    occ += (0.45 - bbMap(x + n*0.45, sc, false, fur).x)*0.9;
+    occ += (1.00 - bbMap(x + n*1.00, sc, false, fur).x)*0.3;
     return clamp(1.0 - occ, 0.0, 1.0);
 }
 
@@ -402,7 +421,7 @@ static float bbOcclusion(float3 x, float3 n, thread const BBScene &sc) {
 // toward the strand roots. local receives torso or head coordinates.
 static float3 bbBoneTex(float3 p, float3 a, float3 b) {
     float3 dir = normalize(b - a), v = p - a;
-    float3 n1 = normalize(cross(dir, float3(1.0, 0.0, 0.0))), n2 = cross(dir, n1);
+    float3 n1 = normalize(cross(dir, float3(1.0, 0.0, 0.0)) + float3(0.0, 1e-4, 0.0)), n2 = cross(dir, n1);
     return float3(dot(v, n1), -dot(v, dir), dot(v, n2));
 }
 static float3 bbFurTex(float3 p, float id, thread const BBPose &m, thread float3 &local) {
@@ -421,12 +440,15 @@ static float3 bbFurTex(float3 p, float id, thread const BBPose &m, thread float3
     float3 hip = m.hip + float3(i == 0 ? 0.95 : -0.95, 0.0, 0.0);
     return (thigh ? bbBoneTex(q, hip, m.knee[i]) : bbBoneTex(q, m.knee[i], m.ankle[i]) + 4.0) + 31.0*float(i + 1);
 }
-// Shag height 0..1: broad clumps, strands and fine fibres along tex.y.
-static float bbFurField(float3 tex) {
-    float clump = bbNoise3(tex*float3(2.4, 0.9, 2.4) + 11.0);
+// Shag: fine strands plus overlapping tufts that hang toward -tex.y. Returns
+// strand height 0..1; tip runs from 0 at a tuft's root to 1 at its point.
+static float bbFurField(float3 tex, thread float &tip) {
     float strand = bbNoise3(tex*float3(10.0, 1.5, 10.0));
     float fine = bbNoise3(tex*float3(27.0, 3.5, 27.0) + 5.0);
-    return 0.45*clump + 0.35*strand + 0.20*fine;
+    float s = tex.y*2.1 + 2.6*noise2(tex.xz*1.7 + 3.0) + 0.9*noise2(tex.xz*4.6 + 9.0) + 0.4*strand;
+    float row = floor(s);
+    tip = (1.0 - (s - row))*(0.45 + 0.55*noise2(tex.xz*1.4 + float2(row*3.7, 1.0)));
+    return 0.6*strand + 0.4*fine;
 }
 static float bbFurLength(float id, float3 local) {
     if (id < 1.5) return 0.36;
@@ -438,7 +460,7 @@ static float bbFurLength(float id, float3 local) {
     return id > 25.5 ? 0.08 : 0.0;
 }
 static float3 bbFurColor(float id, float3 tex, float3 local) {
-    float3 coat = float3(0.86, 0.25, 0.035), cream = float3(0.90, 0.64, 0.33), spot = float3(0.03, 0.40, 0.40);
+    float3 coat = float3(0.86, 0.25, 0.035), cream = float3(0.95, 0.66, 0.30), spot = float3(0.03, 0.40, 0.40);
     if (id > 25.5) return float3(0.10, 0.03, 0.22);
     float patch = smoothstep(0.63, 0.70, bbNoise3(tex*float3(1.25, 1.25, 1.25) + 3.7));
     float3 c = coat;
@@ -484,11 +506,13 @@ static float3 bbShadeMonster(float3 x, float3 n, float3 rd, float id, float sh, 
     float3 tex = bbFurTex(x, id, m, local);
     height = 0.0;
     if (id < 19.5 || id > 25.5) {
-        float len = bbFurLength(id, local);
-        height = bbFurField(tex);
-        float3 alb = bbFurColor(id, tex + float3(0.0, 0.0, 0.0), local);
-        float tone = smoothstep(0.22, 0.78, height);
-        alb *= mix(1.0, mix(0.50, 1.22, tone), clamp(len/0.3, 0.3, 1.0));
+        float len = bbFurLength(id, local), tip;
+        float strand = bbFurField(tex, tip);
+        float shag = clamp(len/0.3, 0.3, 1.0);
+        float3 alb = bbFurColor(id, tex, local);
+        float tone = smoothstep(0.10, 0.90, mix(strand, 0.52*strand + 0.48*tip, shag));
+        height = tone;
+        alb *= mix(1.0, mix(0.50, 1.24, tone), shag);
         if (id > 1.5 && id < 2.5) {
             // Darker lips around the carved mouth keep the grin readable.
             float3 c = local - float3(0.0, m.mouthY, 1.22);
@@ -668,10 +692,10 @@ static float3 bbSky(float3 rd, float time) {
     float el = rd.y/max(length(rd.xz), 1e-3), az = rd.x/max(-rd.z, 0.2);
     float3 c = mix(float3(0.36, 0.60, 0.92), float3(0.04, 0.19, 0.62), smoothstep(-0.05, 0.8, el));
     // Slow clouds; two phases cross-fade so the drift never pops.
-    float2 cp = float2(az*1.5, el*4.4);
+    float2 cp = float2(az*2.3, el*5.6);
     float ph = fract(time/200.0);
     float puff = mix(fbm(cp + float2(ph*2.4, 0.0)), fbm(cp + float2((ph - 1.0)*2.4, 0.0)), ph);
-    c = mix(c, float3(1.0, 1.0, 1.0), 0.92*smoothstep(0.56, 0.74, puff + 0.06*el));
+    c = mix(c, float3(1.0, 1.0, 1.0), 0.94*smoothstep(0.58, 0.70, puff + 0.05*el));
     // Hazy towers beyond the rooftops.
     float cell = floor(az*10.0);
     float tall = 0.14 + 0.20*hash21(float2(cell, 7.0))*step(0.5, hash21(float2(cell, 2.0)));
@@ -751,6 +775,7 @@ static void bbPrepareScene(float t, thread BBScene &sc) {
         float hop = hit*0.4*sin(bbPi*clamp(u/0.45, 0.0, 1.0))*step(abs(z - 2.0), 14.0);
         sc.car[3 + i] = bbMakeCar(float3(bbBridgeX - 1.15, 5.9 + sc.jolt + hop, z), float3(0.0, 0.0, 1.0), i == 0 ? float3(0.80, 0.80, 0.76) : float3(0.36, 0.10, 0.52));
     }
+    for (int i = 0; i < 5; i++) sc.car[i].mid = sc.car[i].pos + sc.car[i].ay*(0.85*sc.car[i].scale.y - sc.car[i].pivot);
 }
 
 static float2 bbProject(float3 w, float3 ro, float3 fw, float3 rt, float3 up, thread float &scale) {
@@ -778,6 +803,9 @@ float3 shade(float2 p, float time, float2 pixel) {
     float tmax = 120.0;
     if (tf < tg && wf.y < roof) { back = 1; tmax = tf; }
     else if (tg < 1e8) { back = 2; tmax = tg; }
+    // Nothing solid rises above the overpass traffic except the punted car.
+    float ceiling = max(8.3, sc.car[1].pos.y + 3.0);
+    float reach = rd.y > 1e-4 ? min(tmax, (ceiling - ro.y)/rd.y) : tmax;
 
     // Sphere-trace the solid scene. Near misses of the monster are kept so
     // the shag can spill past his silhouette.
@@ -786,14 +814,14 @@ float3 shade(float2 p, float time, float2 pixel) {
     bool falling = false;
     for (int i = 0; i < 120; i++) {
         float fur;
-        float2 h = bbMap(ro + rd*tt, sc, fur);
+        float2 h = bbMap(ro + rd*tt, sc, true, fur);
         if (h.x < 0.0012*tt) { hitT = tt; hitId = h.y; break; }
         if (falling && fur > lastFur && lastFur < nearD) { nearD = lastFur; nearT = lastT; }
         falling = fur < lastFur;
         lastFur = fur;
         lastT = tt;
         tt += h.x;
-        if (tt > tmax) break;
+        if (tt > reach) break;
     }
 
     float3 col;
@@ -801,10 +829,12 @@ float3 shade(float2 p, float time, float2 pixel) {
     if (hitT > 0.0) {
         dist = hitT;
         float3 x = ro + rd*hitT;
-        float3 n = bbNormal(x, 0.003 + 0.0008*hitT, sc);
-        float sh = bbShadow(x + n*0.08, sc);
+        float eps = 0.003 + 0.0008*hitT, height, part;
+        float3 n = hitId < 30.0 ? bbMonsterNormal(x, eps, sc.m, part) : bbNormal(x, eps, sc);
+        // Surfaces turned from the sun need no shadow ray.
+        float clearance;
+        float sh = dot(n, bbSun) > -0.15 ? bbShadow(x + n*0.08, sc, clearance) : 0.0;
         float ao = bbOcclusion(x, n, sc);
-        float height;
         if (hitId < 30.0) col = bbShadeMonster(x, n, rd, hitId, sh, ao, sc.m, height);
         else if (hitId < 45.0) col = bbShadeBridge(x, n, rd, sh, ao, sc);
         else col = bbShadeCar(x, n, rd, sh, ao, sc.car[int(hitId - 49.5)]);
@@ -812,14 +842,15 @@ float3 shade(float2 p, float time, float2 pixel) {
         float3 x = ro + rd*tg;
         float fp = tg*px/(bbFocal*max(-rd.y, 0.04));
         float3 alb = bbStreet(x.xz, t, fp);
-        float sh = bbShadow(x + float3(0.0, 0.03, 0.0), sc);
-        float fur;
-        float ao = 0.4 + 0.6*clamp(bbMap(x + float3(0.0, 0.4, 0.0), sc, fur).x/0.4, 0.0, 1.0);
+        float clearance;
+        float sh = bbShadow(x + float3(0.0, 0.03, 0.0), sc, clearance);
+        float ao = 0.4 + 0.6*clamp(clearance/0.45, 0.0, 1.0);
         col = alb*(bbSunColor*bbSun.y*sh + bbSkyColor*ao);
         col += float3(0.45, 0.60, 0.85)*0.10*pow(1.0 - max(-rd.y, 0.0), 6.0)*ao;
     } else if (back == 1) {
         float3 alb = bbFacade(wf.xy, roof, tf*px/bbFocal);
-        float sh = wf.x > 3.0 && wf.x < 17.0 ? bbShadow(wf + float3(0.0, 0.0, 0.05), sc) : 1.0;
+        float clearance;
+        float sh = wf.x > 3.0 && wf.x < 17.0 ? bbShadow(wf + float3(0.0, 0.0, 0.05), sc, clearance) : 1.0;
         col = alb*(bbSunColor*bbSun.z*sh + bbSkyColor*(0.75 + 0.25*smoothstep(0.0, 6.0, wf.y)));
     } else {
         col = bbSky(rd, fmod(max(time, 0.0), 200.0));
@@ -828,21 +859,23 @@ float3 shade(float2 p, float time, float2 pixel) {
 
     // Shaggy fringe: strands that reach past the smooth silhouette.
     float gap = nearD/0.8;
-    if (gap < 0.46) {
+    if (gap < 0.5) {
         float3 xf = ro + rd*nearT;
-        float3 n = bbMonsterNormal(xf, sc.m);
+        float id;
+        float3 n = bbMonsterNormal(xf, 0.01, sc.m, id);
         float3 base = xf - n*gap;
-        float id = bbMonster(base, sc.m).y;
         float3 local;
         float3 tex = bbFurTex(base, id, sc.m, local);
         float len = bbFurLength(id, local);
         if (len > 0.0) {
             // Strands droop, so a tip seen out here grew from a root higher up.
-            float reach = len*(0.30 + 0.95*smoothstep(0.25, 0.75, bbFurField(tex + float3(0.0, 1.1*gap, 0.0))));
-            float alpha = 1.0 - smoothstep(reach*0.45, reach, gap);
+            float tip;
+            float strand = bbFurField(tex + float3(0.0, 0.7*gap, 0.0), tip);
+            float reach = len*(0.20 + 0.25*strand + 0.85*tip*(1.0 - 0.6*abs(n.y)));
+            float alpha = 1.0 - smoothstep(reach*0.72 - 0.03, reach, gap);
             if (alpha > 0.003) {
                 float height;
-                float3 fringe = bbShadeMonster(base, n, rd, id, bbShadow(xf + n*0.1, sc), 1.0, sc.m, height);
+                float3 fringe = bbShadeMonster(base, n, rd, id, smoothstep(-0.25, 0.35, dot(n, bbSun)), 1.0, sc.m, height);
                 col = mix(col, fringe, alpha);
             }
         }
@@ -912,13 +945,13 @@ float3 shade(float2 p, float time, float2 pixel) {
             float2 head = bbProject(brow, ro, fw, rt, up, scale);
             for (int j = 0; j < 3; j++) {
                 float fj = float(j);
-                float life = fract(lt/1.05 - fj/3.0);
-                if (lt < life*1.05) continue;
-                float2 at = head + float2(-0.15 - 0.045*fj + 0.02*sin(7.0*life + fj), 0.04 + 0.05*fj + 0.13*life);
-                float size = 0.034*(1.0 + 0.25*fj)*(1.0 + 0.5*bbImpact(life*0.35));
-                float2 q = bbRot(p - at, bbSinCos(-0.22 + 0.14*fj + 0.1*sin(9.0*life)))/size;
+                float life = fract(lt/1.2 - fj/3.0);
+                if (lt < life*1.2) continue;
+                float2 at = head + float2(-0.15 - 0.03*fmod(fj, 2.0) + 0.012*sin(7.0*life + fj), 0.02 + 0.08*fj + 0.04*life);
+                float size = 0.030*(1.0 + 0.12*fj)*(0.4 + 0.6*smoothstep(0.0, 0.08, life) + 0.35*bbImpact(life*0.4));
+                float2 q = bbRot(p - at, bbSinCos(-0.20 + 0.16*fj + 0.08*sin(9.0*life)))/size;
                 float d = bbHa(q)*size;
-                float fade = 1.0 - smoothstep(0.7, 1.0, life);
+                float fade = smoothstep(0.0, 0.05, life)*(1.0 - smoothstep(0.72, 0.95, life));
                 col = mix(col, float3(0.09, 0.03, 0.12), fade*(1.0 - smoothstep(-aa, aa, d - 0.0045)));
                 col = mix(col, float3(1.0, 0.95, 0.80), fade*(1.0 - smoothstep(-aa, aa, d)));
             }

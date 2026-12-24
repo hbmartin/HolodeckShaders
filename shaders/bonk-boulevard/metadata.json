@@ -2,21 +2,46 @@
   "category": "PROCEDURAL",
   "colors": [
     [
-      0.1,
-      0.2,
-      0.5
+      0.93,
+      0.45,
+      0.08
     ],
     [
-      0.6,
-      0.3,
-      0.8
+      0.22,
+      0.55,
+      0.88
     ]
   ],
-  "description": "A new scene ready for visual refinement.",
+  "description": "A shaggy tangerine giant with teal spots stomps down a sunny toy-town street. He punts a yellow car over the rooftops, flattens a red one underfoot, then bonks his head on a low overpass, sees stars and bursts out laughing before tiptoeing underneath. Dust puffs, cracked footprints and hopping traffic follow every step of the 20-second loop.",
   "id": "bonk-boulevard",
   "name": "Bonk Boulevard",
   "shared": [
     "common",
     "fragment"
-  ]
+  ],
+  "discovery": {
+    "tags": [
+      "monster",
+      "furry",
+      "giant",
+      "cars",
+      "overpass",
+      "city",
+      "cartoon",
+      "slapstick",
+      "funny",
+      "3d"
+    ],
+    "moods": [
+      "energetic"
+    ],
+    "motion": "steady"
+  },
+  "reuse": {
+    "snippets": [
+      "value-noise",
+      "fbm"
+    ],
+    "references": []
+  }
 }

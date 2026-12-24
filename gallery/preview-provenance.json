@@ -144,6 +144,11 @@
     "sourceSha256": "67302c18cbf6b7de0b6bd4087751e95c6d7b9c23e010ec38e9c3bf88a096a4e3",
     "timeSeconds": 3
   },
+  "waterhole-pals": {
+    "previewSha256": "dfe4025f5dfbe2b4e6ce6d103e3d1d35be53aade5b688707d5ca99758f1ac227",
+    "sourceSha256": "806f475987ffdb48425c08c703bea4409728dd1346431cf546beaf7c68930958",
+    "timeSeconds": 9.2
+  },
   "waves": {
     "previewSha256": "0a589949f175d6d6fa529acbff9b3c35a7e5ec5e4efe3dfa55bfc1bda8015034",
     "sourceSha256": "8e082d260cb010a7a392e250ed6db1d5452758daf3eb40c3f1693183b2cf7cc9",

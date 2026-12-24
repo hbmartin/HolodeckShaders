@@ -1,0 +1,54 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.08,
+      0.5,
+      0.6
+    ],
+    [
+      0.98,
+      0.68,
+      0.32
+    ]
+  ],
+  "description": "A split-level view of a savannah waterhole at golden hour. Above the line a spotted hyena waits on the bank beneath thorn trees and a snow-capped mountain; below it a pink axolotl wanders over caustic sand among water grass, lily stems and a passing shoal. Every half minute the axolotl surfaces, the hyena bows to touch noses, then throws back its head and laughs while the axolotl rolls away in a burst of bubbles.",
+  "discovery": {
+    "moods": [
+      "calm",
+      "dreamy"
+    ],
+    "motion": "steady",
+    "tags": [
+      "hyena",
+      "axolotl",
+      "savannah",
+      "underwater",
+      "waterhole",
+      "split level",
+      "africa",
+      "sunset",
+      "caustics",
+      "cartoon",
+      "storybook",
+      "characters"
+    ]
+  },
+  "id": "waterhole-pals",
+  "name": "Waterhole Pals",
+  "reuse": {
+    "references": [
+      "swiftshaders",
+      "hoskins-hash"
+    ],
+    "snippets": [
+      "voronoi",
+      "god-rays",
+      "value-noise"
+    ]
+  },
+  "shared": [
+    "common",
+    "fragment"
+  ]
+}

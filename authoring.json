@@ -62,6 +62,10 @@
     "shaders/warp-speed/body.metal": [
       "warp-speed-2"
     ],
+    "shaders/waterhole-pals/body.metal": [
+      "swiftshaders",
+      "hoskins-hash"
+    ],
     "shaders/waves/body.metal": [],
     "shaders/yule-logs/body.metal": [],
     "shared/common.metal": [

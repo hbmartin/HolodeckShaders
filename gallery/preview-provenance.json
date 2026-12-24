@@ -24,6 +24,11 @@
     "sourceSha256": "3147a33c80d3972de5f6bfa1bf4c8c6c9793c7689005127f1d3019c6c89d55ab",
     "timeSeconds": 3
   },
+  "conway-reef": {
+    "previewSha256": "d30e41a55b572bddd64c34ecc6c2cce20fc2569fe53d0bc16ca2bbe7c11bae58",
+    "sourceSha256": "474f33e1151d510299d745bc90c992b6cf67ce5ae90421482b9919a9b4a0e24d",
+    "timeSeconds": 3
+  },
   "dramamine-sunset": {
     "previewSha256": "b7cc2963469908946dde161d94648dfca7732a7566ff498e3ec8100d7e10e4b2",
     "sourceSha256": "45aec194ad45e2f55d4c1eaf853c75f0502de2fdd90bd8a6eea209aa400d10a9",
@@ -53,6 +58,11 @@
     "previewSha256": "2ef35d9ddbacbf1b12a11b07bacdf13d6fdb9b2090da66b8da1d98abbdeea972",
     "sourceSha256": "0e06ce05592161d21c5db47f7f4913cd78e42158e1e7a843e928ac5a2260e451",
     "timeSeconds": 3
+  },
+  "grand-tour": {
+    "previewSha256": "54110707cb38b3c5e34947c8b444c2c5731677360d7b35af3cb64698bb38e623",
+    "sourceSha256": "080db3aacdff7bfab6429f481cec8d1b165f463ebefb9070efef4f4af3841f09",
+    "timeSeconds": 40.0
   },
   "green-caresses": {
     "previewSha256": "d11e17338f118d1b977ae45240e62a5cc41c1b7c59140eb4eeae5b0dd44ca736",

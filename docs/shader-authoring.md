@@ -16,6 +16,36 @@ An interactive body can also define `fragmentShaderWithInput`. Keep the standard
 
 Texture channels, audio input, previous-frame buffers, and additional passes require explicit integration. Helpers should state whether they return masks, distances, RGB light or complete colors.
 
+### Local clock, season and sun
+
+[Solar Inlet](../shaders/solar-inlet/body.metal) implements the [Holodeck environment contract](https://github.com/hbmartin/Holodeck/pull/124). Define `fragmentShaderWithEnvironment` with the same stage input, buffer 0 and interaction buffer 1 as `fragmentShaderWithInput`. Add `constant ShaderEnvironmentUniforms &env [[buffer(2)]]` as the fourth parameter. Declare these four floats in order for a 16-byte buffer.
+
+```metal
+struct ShaderEnvironmentUniforms {
+    float daySeconds;
+    float yearFraction;
+    float sunAltitude;
+    float sunAzimuth;
+};
+```
+
+- `daySeconds` is local wall time. It wraps from nearly 86400 to zero at midnight and can jump with clock changes. Use a periodic function for daily motion and buffer 0 time for continuous animation.
+- `yearFraction` wraps at 1. Midwinter is 0 and midsummer is 0.5. Holodeck already shifts the phase by half a year south of the equator.
+- `sunAltitude` measures radians above the horizon. Negative values indicate night. `sunAzimuth` increases clockwise from north in radians.
+
+The player prefers the environment entry point, then the input entry point, then the ordinary fragment wrapper. Keep `float3 shade(float2 p, float time, float2 pixel)` for older players. Return clamped RGB and alpha 1 from the optional entry point. Environment scenes capture Play/Pause even if they ignore buffer 1. Solar Inlet maps the press to a wave on the lake.
+
+Apple TV asks for location when an environment scene first plays. Without a fix, it uses the representative city for the time zone, as Mac playback always does. The player supplies solar angles and keeps coordinates private. Allow for minute-sized steps in solar updates.
+
+Offscreen rendering uses a fixed spring afternoon at 16:00 with values `{57600, 0.25, 0.39, 4.36}`. Use these for a matching fallback. After native preflight, test other conditions with the updated tool's direct render command on an assembled source. For example, from the library root:
+
+```sh
+mkdir -p .cache/library
+cat shared/common.metal shaders/solar-inlet/body.metal shared/fragment.metal > .cache/library/inlet.metal
+"$task_shader_tool" render .cache/library/inlet.metal .cache/library/night.png \
+    --day-seconds 79200 --year-fraction 0.5 --sun-altitude -0.6 --sun-azimuth 5.2
+```
+
 ## Discovery and curation
 
 Optional discovery is `{tags: [strings], moods: [strings], motion: string}`. Initial moods are calm, dreamy, energetic; motion is slow, steady, fast. These describe the experience, not performance. Vocabulary additions require updating producer validation and these instructions; apps preserve open string values.

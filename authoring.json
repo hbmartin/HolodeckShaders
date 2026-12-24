@@ -155,7 +155,8 @@
     "shaders/pup-rescue-bay/body.metal": [],
     "shaders/too-many-teddies/body.metal": [],
     "shaders/bonk-boulevard/body.metal": [],
-    "shaders/lattice-drop/body.metal": []
+    "shaders/lattice-drop/body.metal": [],
+    "shaders/grand-tour/body.metal": []
   },
   "upstreamRequirements": {
     "ashima-webgl-noise": {

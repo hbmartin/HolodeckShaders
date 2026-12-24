@@ -1,12 +1,12 @@
 # Authoring and selection
 
-1. Search the library and inspect relevant contracts and complete shaders.
+1. Start with the [shader library guide](shader-library.md). Browse by technique or search the asset specifications, then read the relevant contracts and finished shaders.
 2. Use the authoring skill to copy a matching template into a valid unused asset directory. Check for existing files and symlinks, refuse overwrites, and replace all ID/name placeholders. Refine names, descriptions, code and contracts before reuse.
 3. Copy and adapt recipe functions and their required license notices into the shader body; use canonical shared helpers where appropriate. Retain attribution and describe changes. Follow the Licensing section of `docs/shader-library.md`; metadata and references do not accompany published sources. Record related snippet/reference IDs in metadata.reuse.
 4. Complete the [native checker preflight](#native-checker-preflight), then run native `library validate ROOT --compile` with the same tool and interpreter and an explicit library root. This validates all authoring assets, including temporary template instances, and locally compiles every complete shader, snippet example and shader/snippet template for macOS and tvOS.
    Register new copyable source paths and MIT/CC provenance in `authoring.json`. Portable `holodeck-shader-check validate ROOT` performs static and CPU profile checks without the native CLI. Run native `library validate ROOT --gpu` locally for actual shared-source uniform/clamp, scene geometry/seed, and long-uptime GPU probes. Checker implementation and integration tests live in HolodeckShaderCheck. Linux CI requires the CPU library and license tests; the GPU-only combined-recipe composition test remains explicit local verification. Use the exact locked source checkout as described below.
 5. Render samples with the selected executable's `library render ROOT shader my-scene --times 0,3,10` (or `library render ROOT snippet my-technique`), reusing the exact executable and absolute `--python` interpreter from the preflight. Optional `--width`/`--height` select dimensions. Artifacts go to ignored `.cache/library/`. Review actual animation and target-device performance in the app before selecting a scene.
-6. When editorially ready, add the finished shader ID to the ordered index.shaders array and any appropriate collections. Commit source and metadata, then reload the selected folder in an updated HolodeckMac. The app generates its own previews. Follow the [web gallery workflow](shader-gallery.md) to update a reviewed gallery still.
+6. When editorially ready, add the finished shader ID to the ordered `shaders` array in `index.json` and any appropriate collections. Commit source and metadata. In an updated HolodeckMac, select the library folder in **Settings → Shader Library**, then press **Reload Shaders**. HolodeckMac generates previews. Keep them out of the repository.
 
 ## Runtime contract
 

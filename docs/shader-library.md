@@ -1,42 +1,42 @@
 # Shader library
 
-The app catalog is an editorial selection of finished experiences. The authoring library stores reusable techniques and complete references. One finished shader can be both a catalog entry and a useful example.
+The shader library brings together reusable techniques, upstream references, and finished shaders to study. The app catalog includes the shaders selected in [`index.json`](../index.json).
+
+## Start here
+
+- **Find a technique.** [Browse by technique](#browse-by-technique) or [search all asset specifications](#search-asset-specifications).
+- **Trace an upstream source.** Follow a shader's `reuse.references` or a snippet's attribution. See [References and provenance](#references-and-provenance) to record a source and [Licensing](#licensing) before adapting it.
+- **Start a new asset.** Choose the [shader](../templates/shader/), [snippet](../templates/snippet/), or [reference](../templates/reference/) template. Follow the [authoring workflow](shader-authoring.md) for shaders and snippets, or the [reference workflow](#references-and-provenance) for upstream sources.
+- **Verify or publish a shader.** Follow [validation and delivery](shader-authoring.md#validation-and-delivery), including the [native checker preflight](shader-authoring.md#native-checker-preflight) for native checks. See [discovery and curation](shader-authoring.md#discovery-and-curation) when selecting a finished shader for the catalog.
 
 ## Discovery
 
-Use the [Holodeck authoring skill](../skills/holodeck-authoring/SKILL.md) to search asset names, symbols, tags, search terms and descriptions with `rg`. Read matching specifications, contracts and example files directly. Reference documentation lives in `reference.json`, including optional Markdown `notes`. Paths in specifications are relative to the selected library root.
+### Browse by technique
 
-| Snippet | Use |
-| --- | --- |
-| value-noise | Smooth random fields, grain, mist |
-| fbm | Clouds, nebulae, domain warping |
-| cosine-palette | Continuous color cycles |
-| studio-material | Sphere, floor and studio metal reflections |
-| glowing-ribbons | Soft luminous trails |
-| polar-fold | Mirrored radial patterns |
-| layered-stars | Drifting star layers |
-| aurora-curtains | Noise-modulated curtains of light |
-| simplex-noise-3d | Smooth 3D noise for animated surfaces and volumes |
-| gradient-noise | 2D gradient (Perlin-style) noise |
-| voronoi | Cell distances for cells, edges and caustics |
-| hex-grid | Hexagonal tiling, cell edges and twinkling cells |
-| grid-lines | Antialiased grid masks for surfaces |
-| box-room | Ray–room intersection and bounce paths |
-| sphere-shell | Ray–sphere hits, fresnel and halo glow |
-| hologram-rim | Blue translucent body with amber fresnel rim |
-| impact-ripple | Scheduled impact rings on a sphere |
-| noise-dissolve | Noise-threshold dissolve with glowing edge |
-| kali-starfield | Volumetric Kali-fractal star cloud (CC BY-NC-SA) |
-| ember-sparks | Rising spark particles (CC BY) |
-| rune-glyph | Procedural glyphs for digital rain (CC BY-NC-SA) |
-| god-rays | Swaying light shafts |
-| dot-curtain | Polka-dot and diamond halftone sweeps |
-| sine-warp | Seamless sinusoidal domain warp |
-| color-ramps | Heat ramp and HSL/HSV conversion |
-| rain-ripples | Expanding raindrop rings |
-| crt-overlay | Shadow mask, scanlines and grain over scene colour |
+These are starting points. Open the linked specifications to find the source and provenance. For snippets, read the accompanying `README.md` contract and `example.metal` before adapting code.
 
-Shared-helper snippets link to the existing implementation. Recipe snippets have copyable `code.metal` functions. Every snippet includes a machine-readable specification, a contract and a working example. The example harness concatenates declared existing helpers, recipe code if applicable, the example body and the standard fragment wrapper. It is a validation harness, not a production dependency assembler.
+| Technique | Snippets | Finished shader | Upstream reference |
+| --- | --- | --- | --- |
+| Noise and warping | [Value Noise](../snippets/value-noise/snippet.json) (shared helper), [Simplex Noise 3D](../snippets/simplex-noise-3d/snippet.json) | [Force Shield](../shaders/force-shield/metadata.json) | [Ashima WebGL Noise](../references/ashima-webgl-noise/reference.json) |
+| Grids and geometry | [Grid Lines](../snippets/grid-lines/snippet.json), [Box Room](../snippets/box-room/snippet.json) | [Holodeck Grid](../shaders/holodeck-grid/metadata.json) | [Holodeck Scene](../references/holodeck-scene/reference.json) (inspiration only) |
+| Light and particles | [Ember Sparks](../snippets/ember-sparks/snippet.json), [Glowing Ribbons](../snippets/glowing-ribbons/snippet.json) | [Ember Drift](../shaders/ember-drift/metadata.json) | [Sparks From Fire](../references/sparks-from-fire/reference.json) |
+| Materials and color | [Studio Material](../snippets/studio-material/snippet.json) (shared helper), [Cosine Palette](../snippets/cosine-palette/snippet.json) (shared helper) | [Chrome](../shaders/chrome/metadata.json) | — |
+| Screen effects | [CRT Overlay](../snippets/crt-overlay/snippet.json) | — | [VHS Overlay](../references/vhs-overlay/reference.json) |
+
+A `shared-helper` snippet documents a canonical implementation in `shared/`. A `recipe` snippet includes `code.metal` functions you can copy with their required notices after checking the [license](#licensing). For example validation, the checker assembles the declared shared helpers, any recipe code, the example body, and the standard fragment wrapper. A shader's `reuse` fields identify related assets.
+
+### Search asset specifications
+
+Run these commands from the library root. Replace the search pattern with a name, symbol, tag, or phrase. The first command lists matching specifications. The second lists all specifications.
+
+```sh
+rg -il -g 'snippets/*/snippet.json' -g 'references/*/reference.json' -g 'shaders/*/metadata.json' \
+  -- 'noise|fbm|hdSimplex3' snippets references shaders
+rg --files -g 'snippets/*/snippet.json' -g 'references/*/reference.json' -g 'shaders/*/metadata.json' \
+  snippets references shaders
+```
+
+Read reference guidance in `reference.json`, including optional Markdown `notes`. Resolve paths in asset specifications relative to the selected library root. For agent workflows, use the [Holodeck authoring skill](../skills/holodeck-authoring/SKILL.md). The [vendored Metal skills](../vendor/metal-skills/) cover generic Metal integration.
 
 ## References and provenance
 

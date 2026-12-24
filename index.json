@@ -30,7 +30,8 @@
         "yule-logs",
         "waterhole-pals",
         "moonbound-mischief",
-        "grand-tour"
+        "grand-tour",
+        "redwood-cathedral"
       ]
     },
     {
@@ -134,6 +135,7 @@
     "bonk-boulevard",
     "lattice-drop",
     "grand-tour",
-    "conway-reef"
+    "conway-reef",
+    "redwood-cathedral"
   ]
 }

@@ -1,0 +1,47 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.035,
+      0.105,
+      0.055
+    ],
+    [
+      0.95,
+      0.67,
+      0.3
+    ]
+  ],
+  "description": "Ancient redwoods rise into a deep green canopy as golden sunlight streams through the treetops. Rust-red furrowed bark, fern-covered ground, drifting mist and pollen frame a quiet grove with gently swaying foliage.",
+  "id": "redwood-cathedral",
+  "name": "Redwood Cathedral",
+  "shared": [
+    "common",
+    "fragment"
+  ],
+  "discovery": {
+    "tags": [
+      "forest",
+      "redwoods",
+      "trees",
+      "sunlight",
+      "god-rays",
+      "ferns",
+      "nature",
+      "mist",
+      "woodland"
+    ],
+    "moods": [
+      "calm",
+      "dreamy"
+    ],
+    "motion": "slow"
+  },
+  "reuse": {
+    "snippets": [
+      "god-rays",
+      "value-noise"
+    ],
+    "references": []
+  }
+}

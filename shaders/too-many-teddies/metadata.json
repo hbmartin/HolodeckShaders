@@ -2,21 +2,45 @@
   "category": "PROCEDURAL",
   "colors": [
     [
-      0.1,
-      0.2,
-      0.5
+      0.36,
+      0.72,
+      0.25
     ],
     [
-      0.6,
-      0.3,
-      0.8
+      0.8,
+      0.54,
+      0.26
     ]
   ],
-  "description": "A new scene ready for visual refinement.",
+  "description": "A curly-haired toddler in dungarees stands on a gingham picnic blanket beside a plush teddy bear. The teddy wobbles, squashes and splits in two like a dividing cell, and every bear keeps dividing: 2, 4, 8 and on to 64. The camera cranes up from a sunny, rainbow-topped meadow to a whole crowd of teddies doing a wave, then they pop one after another in comic bursts and the story begins again with one bear.",
   "id": "too-many-teddies",
   "name": "Too Many Teddies",
   "shared": [
     "common",
     "fragment"
-  ]
+  ],
+  "discovery": {
+    "tags": [
+      "teddy bear",
+      "toddler",
+      "kids",
+      "nursery",
+      "cartoon",
+      "meadow",
+      "rainbow",
+      "picnic",
+      "multiplying",
+      "playful"
+    ],
+    "moods": [
+      "energetic"
+    ],
+    "motion": "steady"
+  },
+  "reuse": {
+    "snippets": [
+      "value-noise"
+    ],
+    "references": []
+  }
 }

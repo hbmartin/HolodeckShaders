@@ -23,8 +23,9 @@ constant float bbStandX = 2.905;       // pelvis x after staggering back
 constant float bbBridgeX = 8.0;
 constant float bbFacadeZ = -10.0;
 constant float3 bbSun = float3(-0.47836, 0.76538, 0.43053);
-constant float3 bbSunColor = float3(3.0, 2.72, 2.25);
-constant float3 bbSkyColor = float3(0.26, 0.38, 0.62);
+constant float3 bbSunColor = float3(3.3, 2.9, 2.2);
+constant float3 bbSkyColor = float3(0.30, 0.38, 0.54);
+constant float3 bbBounce = float3(0.42, 0.33, 0.24);
 
 static float2 bbSinCos(float a) { return float2(sin(a), cos(a)); }
 static float2 bbRot(float2 v, float2 sc) { return float2(sc.y*v.x - sc.x*v.y, sc.x*v.x + sc.y*v.y); }
@@ -181,7 +182,7 @@ static void bbPreparePose(float t, thread BBPose &m) {
     float stride = sneak ? 0.35*(1.0 - exp(-sn)) : walk;
     float tau = fract(s);
     float thud = stride*bbImpact(tau);
-    float hipY = 2.2 + stride*0.12*sin(bbPi*tau) - 0.22*thud - 1.25*crouch + 0.07*haUp - 0.12*recoil*cos(9.0*u);
+    float hipY = 2.45 + stride*0.12*sin(bbPi*tau) - 0.22*thud - 1.45*crouch + 0.07*haUp - 0.12*recoil*cos(9.0*u);
     m.root = float3(rootX, 0.0, 0.0);
     m.hip = float3(0.24*stride*sin(bbPi*s), hipY, 0.0);
     m.bound = float3(rootX + 0.9*crouch, 0.5*hipY + 2.1, 0.0);
@@ -209,7 +210,7 @@ static void bbPreparePose(float t, thread BBPose &m) {
         float sw = -side*cos(bbPi*s)*stride;                 // arms swing against the legs
         float3 reach = float3(side*2.0, -0.32 + 0.28*sw*sw, 0.12 + 1.05*sw)*walk;
         reach += float3(side*2.0, -0.35, 0.15)*idle;
-        reach += (i == 1 ? float3(-0.62, 3.55 + 0.10*sin(11.0*u), 1.30) : float3(2.1, 1.5 + 0.35*sin(6.0*u), 0.4))*daze;
+        reach += (i == 0 ? float3(0.62, 3.55 + 0.10*sin(11.0*u), 1.30) : float3(-2.1, 1.5 + 0.35*sin(6.0*u), 0.4))*daze;
         reach += float3(side*1.02, 0.86 + 0.08*haUp, 1.52)*laugh;
         reach += float3(side*0.78, 1.66 + 0.05*sin(bbTau*s), 1.50)*crouch;
         reach *= norm;
@@ -220,7 +221,7 @@ static void bbPreparePose(float t, thread BBPose &m) {
         m.handDir[i] = normalize(reach - m.elbow[i]);
         m.handSide[i] = normalize(cross(m.handDir[i], float3(side, 0.0, 0.0)));
         float3 ankle = float3(side*0.95, 0.40 + foot[i].y, foot[i].x - rootX);
-        bbSolveLimb(m.hip + float3(side*0.95, 0.0, 0.0), ankle, float3(side*0.25, 0.0, 1.0), 1.30, 1.25, m.knee[i]);
+        bbSolveLimb(m.hip + float3(side*0.95, 0.0, 0.0), ankle, float3(side*0.25, 0.0, 1.0), 1.18, 1.14, m.knee[i]);
         m.ankle[i] = ankle;
     }
 }
@@ -328,7 +329,7 @@ static float bbCarDist(float3 p, thread const BBCar &c) {
     return max(min(bbCarBody(q), bbCarWheel(q))*min(c.scale.x, min(c.scale.y, c.scale.z)), bound);
 }
 
-// Overpass: deck, parapets and twin-column piers every 12 m. jolt lifts the
+// Overpass: deck, parapets and twin-column piers every 16 m. jolt lifts the
 // deck for a few frames after the bonk.
 static float bbBridge(float3 p, float jolt) {
     float3 q = float3(p.x - bbBridgeX, p.y, p.z - 20.0);
@@ -337,8 +338,8 @@ static float bbBridge(float3 p, float jolt) {
     q.y -= jolt;
     float deck = bbBox(q - float3(0.0, 5.45, 0.0), float3(2.6, 0.45, 30.0), 0.06);
     float rail = bbBox(float3(abs(q.x) - 2.42, q.y - 6.2, q.z), float3(0.17, 0.42, 30.0), 0.05);
-    float zc = p.z - 5.6;
-    zc -= 12.0*floor(zc/12.0 + 0.5);
+    float zc = p.z - 9.6;
+    zc -= 16.0*floor(zc/16.0 + 0.5);
     float column = max(length(float2(abs(q.x) - 1.5, zc)) - 0.42, p.y - 4.9);
     float cap = bbBox(float3(q.x, p.y - 4.72, zc), float3(2.35, 0.30, 0.62), 0.08);
     return min(min(deck, rail), min(column, cap));
@@ -439,7 +440,7 @@ static float bbFurLength(float id, float3 local) {
 static float3 bbFurColor(float id, float3 tex, float3 local) {
     float3 coat = float3(0.86, 0.25, 0.035), cream = float3(0.90, 0.64, 0.33), spot = float3(0.03, 0.40, 0.40);
     if (id > 25.5) return float3(0.10, 0.03, 0.22);
-    float patch = smoothstep(0.58, 0.66, bbNoise3(tex*0.85 + 3.7));
+    float patch = smoothstep(0.63, 0.70, bbNoise3(tex*float3(1.25, 1.25, 1.25) + 3.7));
     float3 c = coat;
     if (id < 1.5) {
         float belly = smoothstep(1.1, 0.88, length((local.xy - float2(0.0, 1.0))/float2(1.15, 1.35)))*smoothstep(0.25, 0.8, local.z);
@@ -460,7 +461,7 @@ static float3 bbFurLight(float3 alb, float3 n, float3 rd, float sh, float ao, fl
     float wrap = clamp((ndl + 0.45)/1.45, 0.0, 1.0);
     float occ = ao*mix(0.5, 1.0, height);
     float3 c = alb*(bbSunColor*wrap*wrap*mix(0.18, 1.0, sh)*mix(0.7, 1.0, height)
-                  + bbSkyColor*(0.6 + 0.4*n.y)*occ + float3(0.20, 0.15, 0.10)*(0.5 - 0.5*n.y)*occ);
+                  + bbSkyColor*(0.6 + 0.4*n.y)*occ + bbBounce*(0.5 - 0.5*n.y)*occ);
     // Strands hang down the surface; a soft sheen follows them.
     float3 down = float3(0.0, -1.0, 0.0);
     float3 tangent = normalize(down - n*dot(down, n) + n*0.35);
@@ -472,7 +473,7 @@ static float3 bbFurLight(float3 alb, float3 n, float3 rd, float sh, float ao, fl
 }
 static float3 bbGloss(float3 alb, float3 n, float3 rd, float sh, float ao, float shine) {
     float ndl = max(dot(n, bbSun), 0.0);
-    float3 c = alb*(bbSunColor*ndl*sh + bbSkyColor*(0.6 + 0.4*n.y)*ao + float3(0.20, 0.15, 0.10)*(0.5 - 0.5*n.y)*ao);
+    float3 c = alb*(bbSunColor*ndl*sh + bbSkyColor*(0.6 + 0.4*n.y)*ao + bbBounce*(0.5 - 0.5*n.y)*ao);
     float3 hv = normalize(bbSun - rd);
     float fres = pow(1.0 - max(dot(n, -rd), 0.0), 4.0);
     c += shine*(bbSunColor*pow(max(dot(n, hv), 0.0), 90.0)*sh*1.4 + float3(0.45, 0.62, 0.90)*(0.04 + 0.5*fres)*smoothstep(-0.2, 0.5, reflect(rd, n).y)*ao);
@@ -573,7 +574,7 @@ static float3 bbShadeBridge(float3 x, float3 n, float3 rd, float sh, float ao, t
 static float3 bbStreet(float2 g, float t, float fp) {
     float grit = noise2(g*5.0), speck = hash21(floor(g*38.0));
     if (g.y < 4.4 && g.y > -5.6) {
-        float3 c = float3(0.046, 0.048, 0.054)*(0.72 + 0.56*grit) + 0.010*speck;
+        float3 c = float3(0.036, 0.038, 0.044)*(0.72 + 0.56*grit) + 0.008*speck;
         c *= 0.85 + 0.3*noise2(g*0.6);
         float aa = fp + 0.012;
         float dash = (1.0 - smoothstep(0.07 - aa, 0.07 + aa, abs(g.y)))*smoothstep(0.02, 0.0, fract(g.x/4.2) - 0.48);
@@ -623,7 +624,7 @@ static float3 bbFacade(float2 w, float roof, float fp) {
     float cell = w.x < 4.3 ? (w.x + 61.7)/6.6 : (w.x - 12.6)/6.6 + 40.0;
     float id = floor(cell), fx = fract(cell)*6.6;
     float h1 = hash21(float2(id, 9.0)), h2 = hash21(float2(id, 21.0));
-    float3 wall = mix(0.5 + 0.33*cos(bbTau*(h1 + float3(0.02, 0.17, 0.38))), float3(0.62, 0.55, 0.46), 0.42);
+    float3 wall = mix(0.5 + 0.36*cos(bbTau*(h1 + float3(0.02, 0.17, 0.38))), float3(0.62, 0.52, 0.40), 0.30);
     float3 trim = float3(0.74, 0.72, 0.66);
     float3 glass = float3(0.03, 0.07, 0.13);
     float3 c = wall;
@@ -665,18 +666,18 @@ static float3 bbFacade(float2 w, float roof, float fp) {
 
 static float3 bbSky(float3 rd, float time) {
     float el = rd.y/max(length(rd.xz), 1e-3), az = rd.x/max(-rd.z, 0.2);
-    float3 c = mix(float3(0.50, 0.70, 0.93), float3(0.08, 0.27, 0.74), smoothstep(-0.05, 0.75, el));
+    float3 c = mix(float3(0.36, 0.60, 0.92), float3(0.04, 0.19, 0.62), smoothstep(-0.05, 0.8, el));
     // Slow clouds; two phases cross-fade so the drift never pops.
     float2 cp = float2(az*1.5, el*4.4);
     float ph = fract(time/200.0);
     float puff = mix(fbm(cp + float2(ph*2.4, 0.0)), fbm(cp + float2((ph - 1.0)*2.4, 0.0)), ph);
-    c = mix(c, float3(0.95, 0.96, 0.98), 0.9*smoothstep(0.50, 0.72, puff + 0.1*el));
+    c = mix(c, float3(1.0, 1.0, 1.0), 0.92*smoothstep(0.56, 0.74, puff + 0.06*el));
     // Hazy towers beyond the rooftops.
     float cell = floor(az*10.0);
-    float tall = 0.16 + 0.22*hash21(float2(cell, 7.0))*step(0.4, hash21(float2(cell, 2.0)));
+    float tall = 0.14 + 0.20*hash21(float2(cell, 7.0))*step(0.5, hash21(float2(cell, 2.0)));
     if (el < tall) {
         float lit = step(0.6, hash21(floor(float2(az*80.0, el*60.0))));
-        c = mix(c, float3(0.34, 0.47, 0.66)*(0.9 + 0.12*lit), 0.72);
+        c = mix(c, float3(0.26, 0.42, 0.68)*(0.92 + 0.12*lit), 0.55);
     }
     return c;
 }
@@ -823,7 +824,7 @@ float3 shade(float2 p, float time, float2 pixel) {
     } else {
         col = bbSky(rd, fmod(max(time, 0.0), 200.0));
     }
-    if (back != 0 || hitT > 0.0) col = mix(col, float3(0.50, 0.66, 0.88), 1.0 - exp(-0.0035*dist));
+    if (back != 0 || hitT > 0.0) col = mix(col, float3(0.42, 0.62, 0.90), 1.0 - exp(-0.0016*dist));
 
     // Shaggy fringe: strands that reach past the smooth silhouette.
     float gap = nearD/0.8;
@@ -848,7 +849,11 @@ float3 shade(float2 p, float time, float2 pixel) {
     }
 
     // Soft exposure roll-off, then flat cartoon overlays in screen space.
-    col = 1.0 - exp(-max(col, 0.0)*0.95);
+    col = 1.0 - exp(-max(col, 0.0)*0.9);
+    col = mix(float3(dot(col, float3(0.25, 0.60, 0.15))), col, 1.22);
+    float3 enc = sqrt(max(col, 0.0));
+    enc = mix(enc, enc*enc*(3.0 - 2.0*enc), 0.45);
+    col = enc*enc;
     float aa = px*1.4, scale;
     float u = t - bbBonkTime;
     // Dust kicked up by each stomp.

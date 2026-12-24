@@ -1,0 +1,48 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.02,
+      0.08,
+      0.3
+    ],
+    [
+      0.15,
+      0.75,
+      1.0
+    ]
+  ],
+  "description": "An endless falling-block puzzle of glowing glass pieces in a holographic grid room. Swipe left or right on the Siri Remote clickpad to slide the piece, swipe up or down to turn it, and press Play/Pause to drop it into the matching pocket and clear the rows. Left alone, it plays itself.",
+  "discovery": {
+    "moods": [
+      "energetic"
+    ],
+    "motion": "steady",
+    "tags": [
+      "game",
+      "puzzle",
+      "blocks",
+      "neon",
+      "hologram",
+      "grid",
+      "arcade",
+      "interactive"
+    ]
+  },
+  "id": "lattice-drop",
+  "name": "Lattice Drop",
+  "reuse": {
+    "references": [],
+    "snippets": [
+      "grid-lines",
+      "box-room",
+      "noise-dissolve",
+      "cosine-palette",
+      "value-noise"
+    ]
+  },
+  "shared": [
+    "common",
+    "fragment"
+  ]
+}

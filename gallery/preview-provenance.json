@@ -74,6 +74,11 @@
     "sourceSha256": "4507168d3e1b34b1ba01870ae14b6443ba0f025f8cff655b04cd6ee1d0e529e4",
     "timeSeconds": 3
   },
+  "lattice-drop": {
+    "previewSha256": "7afff4d1e7db87444e077fb0475f7d90f0603fe2ddeeb37939359e512aa5a2a9",
+    "sourceSha256": "b64e7326b0e6e27fcd3e8338822143992a9df7e4d2b6e47e5e48563c2abaf0aa",
+    "timeSeconds": 2.7
+  },
   "light-grid": {
     "previewSha256": "c14439efee7401294ebc62161ee170ef4d80e889347afd99a1daa7c8aa8d5e93",
     "sourceSha256": "0bec1a50a44ca4a9603ef59fb32be0cfcf1c24072b8dc2a40f5cc787bdb94ff7",

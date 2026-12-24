@@ -1,0 +1,51 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.02,
+      0.05,
+      0.16
+    ],
+    [
+      1.0,
+      0.72,
+      0.34
+    ]
+  ],
+  "description": "A ray-traced tour of the solar system. All eight planets follow their real orbits, solved with Kepler's equation at one Earth year every 20 seconds, while the camera glides from the whole system into close passes of each world: Earth and its Moon, Jupiter's storms and moons, Saturn's rings and their shadows. Distances and sizes are compressed so everything stays in view. Drag on the Siri Remote clickpad to swing and tilt the camera, and press Play/Pause to launch a comet round the Sun.",
+  "discovery": {
+    "moods": [
+      "dreamy"
+    ],
+    "motion": "steady",
+    "tags": [
+      "space",
+      "solar-system",
+      "planets",
+      "orbits",
+      "sun",
+      "saturn",
+      "earth",
+      "comet",
+      "astronomy",
+      "realistic",
+      "3d",
+      "interactive"
+    ]
+  },
+  "id": "grand-tour",
+  "name": "Grand Tour",
+  "reuse": {
+    "references": [],
+    "snippets": [
+      "sphere-shell",
+      "layered-stars",
+      "value-noise",
+      "fbm"
+    ]
+  },
+  "shared": [
+    "common",
+    "fragment"
+  ]
+}

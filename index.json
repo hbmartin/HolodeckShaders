@@ -27,7 +27,8 @@
         "gingerbread-lane",
         "saguaro-sunrise",
         "waterhole-pals",
-        "moonbound-mischief"
+        "moonbound-mischief",
+        "grand-tour"
       ]
     },
     {
@@ -77,7 +78,8 @@
         "moonbound-mischief",
         "pup-rescue-bay",
         "too-many-teddies",
-        "bonk-boulevard"
+        "bonk-boulevard",
+        "grand-tour"
       ]
     }
   ],
@@ -123,6 +125,7 @@
     "moonbound-mischief",
     "pup-rescue-bay",
     "too-many-teddies",
-    "bonk-boulevard"
+    "bonk-boulevard",
+    "grand-tour"
   ]
 }

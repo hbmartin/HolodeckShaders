@@ -1,0 +1,40 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.1,
+      0.32,
+      0.38
+    ],
+    [
+      0.82,
+      0.64,
+      0.39
+    ]
+  ],
+  "description": "A quiet visual story of next-word generation. A familiar sentence separates into glowing word pieces, curved threads reveal relationships, and a small signal crosses four sparse layers. Several possible endings appear; MAT joins the sentence before the seamless 32-second loop begins again.",
+  "id": "a-word-takes-shape",
+  "name": "A Word Takes Shape",
+  "shared": [
+    "common",
+    "fragment"
+  ],
+  "discovery": {
+    "tags": [
+      "ai",
+      "language",
+      "words",
+      "neural-network",
+      "generative",
+      "educational",
+      "minimal",
+      "glow",
+      "connections"
+    ],
+    "moods": [
+      "calm",
+      "dreamy"
+    ],
+    "motion": "slow"
+  }
+}

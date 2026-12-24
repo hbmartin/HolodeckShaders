@@ -158,7 +158,8 @@
     "shaders/lattice-drop/body.metal": [],
     "shaders/grand-tour/body.metal": [],
     "shaders/conway-reef/body.metal": [],
-    "shaders/redwood-cathedral/body.metal": []
+    "shaders/redwood-cathedral/body.metal": [],
+    "shaders/a-word-takes-shape/body.metal": []
   },
   "upstreamRequirements": {
     "ashima-webgl-noise": {

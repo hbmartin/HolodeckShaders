@@ -1,0 +1,40 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.22,
+      0.69,
+      0.94
+    ],
+    [
+      0.94,
+      0.22,
+      0.16
+    ]
+  ],
+  "description": "A sunny cartoon rescue headquarters above a sparkling bay. A paw-badged lookout tower, yellow slide, fire truck and police cruiser surround three cheerful pups in rescue gear, while a pink helicopter hovers overhead. Tails wag, eyes blink, beacons sweep and clouds drift.",
+  "id": "pup-rescue-bay",
+  "name": "Pup Rescue Bay",
+  "shared": [
+    "common",
+    "fragment"
+  ],
+  "discovery": {
+    "tags": [
+      "dogs",
+      "puppies",
+      "rescue",
+      "tower",
+      "vehicles",
+      "helicopter",
+      "cartoon",
+      "bay",
+      "sunny",
+      "playful"
+    ],
+    "moods": [
+      "energetic"
+    ],
+    "motion": "steady"
+  }
+}

@@ -12,7 +12,7 @@
       0.3
     ]
   ],
-  "description": "Ancient redwoods rise into a deep green canopy as golden sunlight streams through the treetops. Rust-red furrowed bark, fern-covered ground, drifting mist and pollen frame a quiet grove with gently swaying foliage.",
+  "description": "Ancient redwoods rise into a deep green canopy as golden sunlight streams through the treetops. Foxgloves, trilliums, blooming rhododendrons and wildflower drifts gather among sword ferns and a mossy fallen log, while mist and pollen hang in the light and the view drifts slowly through the grove.",
   "id": "redwood-cathedral",
   "name": "Redwood Cathedral",
   "shared": [
@@ -27,6 +27,10 @@
       "sunlight",
       "god-rays",
       "ferns",
+      "flowers",
+      "wildflowers",
+      "foxgloves",
+      "rhododendron",
       "nature",
       "mist",
       "woodland"

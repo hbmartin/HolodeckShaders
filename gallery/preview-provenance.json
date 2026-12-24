@@ -154,6 +154,11 @@
     "sourceSha256": "5998de1ac5d3a847e696de142105a3d6ab39e49e87cf5277006d154fac6ce273",
     "timeSeconds": 3
   },
+  "redwood-cathedral": {
+    "previewSha256": "273e85a3235868ceb448ba74ada65d06ce06d44d5d7fc23da18b17d96ad92587",
+    "sourceSha256": "34b83d37397d9aaa034656254984aa5eddf84ef123f42332b54212bff3064aa6",
+    "timeSeconds": 48.0
+  },
   "rift-run": {
     "previewSha256": "69e5f261ec2d4207748850a91f726eeab00e9a6ed957bc18ef3d89db6319a1df",
     "sourceSha256": "645017c7722c09d1ea2a0ce1ffe44dc18ddb73190657336efaea9358fd2ea288",

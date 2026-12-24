@@ -4946,3 +4946,267 @@ else:
             self.run_render(omit_source=True)
         self.assertEqual(self.preview.read_bytes(), b"old still")
         self.assertEqual(self.manifest.read_text(encoding="utf-8"), "{")
+
+
+class StaleStillTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.gallery = self.root / "gallery"
+        self.previews = self.gallery / "previews"
+        self.previews.mkdir(parents=True)
+        (self.gallery / ".render.lock").touch()
+        self.provenance = self.gallery / "preview-provenance.json"
+        self.times = self.gallery / "preview-times.json"
+        self.times.write_text('{"waves": 7.5}', encoding="utf-8")
+        self.sources = {shader_id: f"{shader_id} source".encode() for shader_id in ("aurora", "waves", "plasma")}
+        self.write_index("aurora", "waves")
+        self.artifact = self.root / "checker.pyz"
+        self.artifact.write_bytes(b"prepared checker")
+        self.summary = self.root / "step-summary.md"
+        # Start with a current still for each indexed shader.
+        self.render_stale()
+        self.assertEqual(self.rendered, ["aurora", "waves"])
+
+    def write_index(self, *shader_ids):
+        index = {"shaders": list(shader_ids), "defaultShaderID": shader_ids[0]}
+        (self.root / "index.json").write_text(json.dumps(index), encoding="utf-8")
+
+    def add_leftovers(self, shader_id):
+        (self.previews / f"{shader_id}.webp").write_bytes(b"leftover still")
+        self.edit(self.provenance, lambda records: records.update({shader_id: records["aurora"]}))
+        self.edit(self.times, lambda times: times.update({shader_id: 4}))
+
+    def edit(self, path, change):
+        contents = json.loads(path.read_text(encoding="utf-8"))
+        change(contents)
+        path.write_text(json.dumps(contents), encoding="utf-8")
+
+    def read(self, path):
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def snapshot(self):
+        return {path: path.read_bytes() for path in self.gallery.rglob("*") if path.is_file()}
+
+    def run_command(self, command, **options):
+        if "assemble" in command:
+            shader_id = command[command.index("shader") + 1]
+            Path(command[command.index("--output") + 1]).write_bytes(self.sources[shader_id])
+        elif command[1:3] == ["library", "render"]:
+            shader_id = command[command.index("shader") + 1]
+            self.rendered.append(shader_id)
+            output = Path(command[command.index("--output-dir") + 1])
+            output.mkdir()
+            (output / "frame.png").write_bytes(b"frame")
+            (output / "source.metal").write_bytes(self.sources[shader_id])
+        elif command[0] == "/test/cwebp":
+            still = Path(command[-1])
+            still.write_bytes(b"still of " + self.sources[still.stem])
+        return subprocess.CompletedProcess(command, 0)
+
+    def render_stale(self):
+        self.rendered = []
+        self.stdout, self.stderr = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(shutil, "which", side_effect=lambda name: f"/test/{name}"))
+            stack.enter_context(mock.patch.object(subprocess, "run", side_effect=self.run_command))
+            stack.enter_context(contextlib.redirect_stdout(self.stdout))
+            stack.enter_context(contextlib.redirect_stderr(self.stderr))
+            GALLERY["render_stale"](self.root)
+
+    def check(self, *, assembly=None):
+        def assemble(command, shader_id):
+            self.run_command(command)
+
+        self.stdout, self.stderr = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.summary)}))
+            stack.enter_context(mock.patch.object(subprocess, "run", side_effect=self.run_command))
+            stack.enter_context(mock.patch.dict(GALLERY["check"].__globals__, {"run_assembly": assembly or assemble}))
+            stack.enter_context(contextlib.redirect_stdout(self.stdout))
+            stack.enter_context(contextlib.redirect_stderr(self.stderr))
+            GALLERY["check"](self.root, checker_artifact=self.artifact)
+
+    def test_current_stills_are_not_rendered_again(self):
+        original = self.snapshot()
+        self.render_stale()
+        self.assertEqual(self.rendered, [])
+        self.assertEqual(self.snapshot(), original)
+        self.assertIn("All 2 gallery stills are current", self.stdout.getvalue())
+
+    def test_renders_only_missing_and_outdated_stills(self):
+        aurora = (self.previews / "aurora.webp").stat()
+        changes = {
+            "preview source differs": lambda: self.sources.update(waves=b"edited source"),
+            "preview timestamp changed": lambda: self.edit(self.times, lambda times: times.update(waves=9)),
+            "preview image differs": lambda: (self.previews / "waves.webp").write_bytes(b"swapped still"),
+            "preview provenance is missing": lambda: self.edit(self.provenance, lambda records: records.pop("waves")),
+            "preview is missing": (self.previews / "waves.webp").unlink,
+        }
+        for issue, change in changes.items():
+            with self.subTest(issue=issue):
+                change()
+                with self.assertRaisesRegex(ValueError, "^1 gallery problem found"):
+                    self.check()
+                self.assertIn(f"waves: {issue}", self.stderr.getvalue())
+                self.render_stale()
+                self.assertEqual(self.rendered, ["waves"])
+                self.assertIn(f"waves: {issue}", self.stdout.getvalue())
+                self.check()
+        self.assertTrue(os.path.samestat(aurora, (self.previews / "aurora.webp").stat()))
+
+    def test_linked_still_is_replaced(self):
+        target = self.root / "elsewhere.webp"
+        still = self.previews / "waves.webp"
+        still.rename(target)
+        still.symlink_to(target)
+        self.render_stale()
+        self.assertEqual(self.rendered, ["waves"])
+        self.assertFalse(still.is_symlink())
+
+    def test_unreadable_provenance_is_rebuilt(self):
+        original = self.read(self.provenance)
+        self.provenance.write_text("{", encoding="utf-8")
+        self.render_stale()
+        self.assertEqual(self.rendered, ["aurora", "waves"])
+        self.assertEqual(self.read(self.provenance), original)
+
+    def test_removes_only_what_unindexed_shaders_left_behind(self):
+        original = self.snapshot()
+        self.add_leftovers("plasma")
+        unrelated = self.previews / "my notes.webp"
+        unrelated.write_bytes(b"unrelated")
+        with self.assertRaisesRegex(ValueError, "^2 gallery problems found"):
+            self.check()
+
+        self.render_stale()
+
+        self.assertEqual(self.rendered, [])
+        self.assertEqual(unrelated.read_bytes(), b"unrelated")
+        self.assertIn("'my notes'", self.stderr.getvalue())
+        self.assertIn("Removed gallery/previews/plasma.webp", self.stdout.getvalue())
+        self.assertIn("Removed plasma from gallery/preview-times.json", self.stdout.getvalue())
+        unrelated.unlink()
+        self.assertEqual(set(self.snapshot()), set(original))
+        self.assertEqual(self.read(self.times), {"waves": 7.5})
+        self.assertEqual(set(self.read(self.provenance)), {"aurora", "waves"})
+        self.check()
+
+    def test_misspelled_timestamp_is_kept_and_rejected(self):
+        self.edit(self.times, lambda times: times.update(wavse=times.pop("waves")))
+        original = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "unknown indexed shaders: wavse"):
+            self.render_stale()
+        self.assertEqual(self.rendered, [])
+        self.assertEqual(self.snapshot(), original)
+
+    def test_failed_removal_can_be_repeated(self):
+        self.add_leftovers("plasma")
+        original_unlink = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if path == "plasma.webp":
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+            return original_unlink(path, *args, **kwargs)
+
+        with mock.patch.object(os, "unlink", side_effect=unlink):
+            with self.assertRaisesRegex(PermissionError, "gallery/previews/plasma.webp"):
+                self.render_stale()
+        # The removal that finished is still reported.
+        self.assertIn("Removed plasma from gallery/preview-times.json", self.stdout.getvalue())
+        self.assertNotIn("Removed gallery/previews/plasma.webp", self.stdout.getvalue())
+        self.render_stale()
+        self.check()
+
+    def test_keeps_a_still_published_while_waiting_for_the_lock(self):
+        acquire = GALLERY["acquire_render_lock"]
+
+        def publish_then_acquire(gallery, descriptor):
+            if not (self.previews / "plasma.webp").exists():
+                self.write_index("aurora", "waves", "plasma")
+                self.add_leftovers("plasma")
+            acquire(gallery, descriptor)
+
+        with mock.patch.dict(GALLERY["render_stale"].__globals__, {"acquire_render_lock": publish_then_acquire}):
+            self.render_stale()
+        self.assertNotIn("Removed", self.stdout.getvalue())
+        self.assertEqual(self.read(self.times), {"waves": 7.5, "plasma": 4})
+        self.assertEqual(self.rendered, ["plasma"])
+
+    def test_check_reports_every_problem_without_changing_the_gallery(self):
+        (self.previews / "aurora.webp").unlink()
+        self.edit(self.times, lambda times: times.update(waves=-1))
+        self.add_leftovers("plasma")
+        original = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "^4 gallery problems found.* render --stale"):
+            self.check()
+        summary = self.summary.read_text(encoding="utf-8")
+        self.assertIn("### Shader gallery still check", summary)
+        for problem in (
+            "aurora: preview is missing", "timestamp for &#x27;waves&#x27; must be", "unknown indexed shaders: plasma",
+            "Remove preview files or provenance for unindexed shaders: plasma",
+        ):
+            self.assertIn(problem, summary)
+        self.assertNotIn("check failed", summary)
+        self.assertEqual(self.snapshot(), original)
+
+    def test_check_reports_success_and_incomplete_runs(self):
+        self.check()
+        self.assertIn("All 2 gallery stills are current", self.stdout.getvalue())
+        self.assertIn("No gallery warnings.", self.summary.read_text(encoding="utf-8"))
+        self.summary.unlink()
+
+        def fail(command, shader_id):
+            raise GALLERY["AssemblyError"](shader_id, "exit status 1", "missing snippet")
+
+        with self.assertRaisesRegex(ValueError, "Could not assemble shader 'aurora'"):
+            self.check(assembly=fail)
+        summary = self.summary.read_text(encoding="utf-8")
+        self.assertIn("Gallery check failed. The preview check was incomplete.", summary)
+        self.assertIn("missing snippet", summary)
+
+    def test_shader_tool_on_path_precedes_the_installed_app(self):
+        find = GALLERY["find_render_tools"]
+        app_tool = "/Applications/HolodeckMac.app/Contents/Resources/Tools/holodeck-shader-tool"
+        user_tool = os.path.expanduser(f"~{app_tool}")
+        for installed, expected in (
+            ({"holodeck-shader-tool": "/dev-build/holodeck-shader-tool", app_tool: app_tool},
+             "/dev-build/holodeck-shader-tool"),
+            ({app_tool: app_tool, user_tool: user_tool}, app_tool),
+            ({user_tool: user_tool}, user_tool),
+        ):
+            with self.subTest(expected=expected):
+                available = {**installed, "cwebp": "/test/cwebp"}
+                with mock.patch.object(shutil, "which", side_effect=available.get):
+                    self.assertEqual(find()[:2], (expected, "/test/cwebp"))
+        for available, message in (({"cwebp": "/test/cwebp"}, "Install HolodeckMac"), ({app_tool: app_tool}, "cwebp")):
+            with mock.patch.object(shutil, "which", side_effect=available.get):
+                with self.assertRaisesRegex(ValueError, message):
+                    find()
+
+    def run_main(self, *arguments):
+        main = GALLERY["main"]
+        self.commands = {name: mock.Mock() for name in ("render", "render_stale", "build", "check")}
+        self.commands["check"].side_effect = ValueError("1 gallery problem found")
+        fixture = {"__file__": str(self.root / "tools/shader_gallery.py"), **self.commands}
+        self.stderr = io.StringIO()
+        with mock.patch.dict(main.__globals__, fixture), contextlib.redirect_stderr(self.stderr):
+            with mock.patch.object(sys, "argv", ["shader_gallery.py", *arguments]):
+                main()
+
+    def test_cli_dispatches_stale_renders_and_checks(self):
+        root = self.root.resolve()
+        self.run_main("render", "--stale")
+        self.commands["render_stale"].assert_called_once_with(root, cli=True)
+        self.commands["render"].assert_not_called()
+
+        with self.assertRaises(SystemExit) as caught:
+            self.run_main("check", "--checker-artifact", str(self.artifact))
+        self.assertEqual(caught.exception.code, 1)
+        self.commands["check"].assert_called_once_with(root, checker_artifact=self.artifact)
+        self.assertEqual(self.stderr.getvalue(), "shader gallery: 1 gallery problem found\n")
+
+        with self.assertRaises(SystemExit) as caught:
+            self.run_main("render", "--stale", "--shader", "aurora")
+        self.assertEqual(caught.exception.code, 2)

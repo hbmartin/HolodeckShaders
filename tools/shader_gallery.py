@@ -46,9 +46,16 @@ STOP_WARNING_POLL = 0.05
 WARNING_PREFIX = "shader gallery warning: "
 PREVIEW_DIRECTORY = Path("gallery/previews")
 PROVENANCE_PATH = PREVIEW_DIRECTORY.parent / "preview-provenance.json"
+PREVIEW_TIMES_PATH = PREVIEW_DIRECTORY.parent / "preview-times.json"
 RENDER_LOCK_PATH = PREVIEW_DIRECTORY.parent / ".render.lock"
 RENDER_LOCK_RESTORE_INSTRUCTIONS = (
     "Wait for all gallery renders to exit, restore it from the checkout, then render again"
+)
+# Tried in order. PATH comes first so another build can take precedence over the installed app.
+SHADER_TOOLS = (
+    "holodeck-shader-tool",
+    "/Applications/HolodeckMac.app/Contents/Resources/Tools/holodeck-shader-tool",
+    "~/Applications/HolodeckMac.app/Contents/Resources/Tools/holodeck-shader-tool",
 )
 # Signals that would stop render between installing stills and recording them in provenance.
 TERMINATION_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -669,7 +676,7 @@ def valid_timestamp(value):
 
 
 def read_preview_times(root, indexed, *, warn=None):
-    path = Path("gallery/preview-times.json")
+    path = PREVIEW_TIMES_PATH
     # The native renderer consumes floating-point seconds. Parsing numbers this way
     # also lets the build diagnose arbitrarily large integers one entry at a time.
     times = read_preview_config(root, path, object_pairs_hook=timestamp_object, parse_int=float)
@@ -839,22 +846,22 @@ def remove_staged_provenance(gallery, name, report_warning=None):
             report_warning(f"Could not remove temporary provenance file {PROVENANCE_PATH.with_name(name)}: {error}")
 
 
-def reserve_render_provenance(gallery, cleanup, report_warning):
-    name = f".{PROVENANCE_PATH.name}.{token_hex(8)}.tmp"
+def reserve_render_provenance(gallery, cleanup, report_warning, *, path=PROVENANCE_PATH):
+    name = f".{path.name}.{token_hex(8)}.tmp"
 
     def open_relative(path, flags):
         descriptor = os.open(path, flags | os.O_NOFOLLOW, 0o666, dir_fd=gallery)
         cleanup.callback(remove_staged_provenance, gallery, name, report_warning)
         return descriptor
 
-    with file_io(PROVENANCE_PATH.with_name(name)):
+    with file_io(path.with_name(name)):
         target = open(name, "x", encoding="utf-8", opener=open_relative)
     return name, target
 
 
-def stage_render_provenance(gallery, cleanup, provenance, report_warning):
-    name, target = reserve_render_provenance(gallery, cleanup, report_warning)
-    path = PROVENANCE_PATH.with_name(name)
+def stage_render_provenance(gallery, cleanup, provenance, report_warning, *, path=PROVENANCE_PATH):
+    name, target = reserve_render_provenance(gallery, cleanup, report_warning, path=path)
+    path = path.with_name(name)
     with close_output(target, path):
         with file_io(path):
             target.write(json.dumps(provenance, indent=2, sort_keys=True) + "\n")
@@ -1127,22 +1134,31 @@ def run_render_command(command, scratch):
     result.check_returncode()
 
 
-def stage_render(root, shader_ids, preview_times, provenance, scratch):
-    installed_tool = shutil.which("holodeck-shader-tool")
+def find_render_tools():
+    """Return the shader tool, WebP encoder, and Python interpreter that render uses."""
+    installed_tool = next(filter(None, (shutil.which(os.path.expanduser(name)) for name in SHADER_TOOLS)), None)
     if installed_tool is None:
-        raise ValueError("Install holodeck-shader-tool and its matching resource bundle on PATH")
+        raise ValueError(
+            "Install HolodeckMac in /Applications, or put holodeck-shader-tool and its matching resource bundle on PATH"
+        )
     encoder = shutil.which("cwebp")
     if encoder is None:
         raise ValueError("Install cwebp (brew install webp) to render gallery stills")
+    return str(Path(installed_tool).absolute()), encoder, str(Path(sys.executable).absolute())
 
-    python = str(Path(sys.executable).absolute())
-    tool = str(Path(installed_tool).absolute())
-    print_status(f"Using Holodeck shader tool: {tool}", flush=True)
+
+def verify_shader_tool(root, tool, python, scratch):
     run_render_command(
         [python, "-I", str(root / "tools/checker_bootstrap.py"),
          "verify-native", "--tool", tool, "--python", python],
         scratch,
     )
+
+
+def stage_render(root, shader_ids, preview_times, provenance, scratch):
+    tool, encoder, python = find_render_tools()
+    print_status(f"Using Holodeck shader tool: {tool}", flush=True)
+    verify_shader_tool(root, tool, python, scratch)
     run_render_command(
         [tool, "library", "validate", str(root), "--compile", "--python", python],
         scratch,
@@ -1174,6 +1190,92 @@ def stage_render(root, shader_ids, preview_times, provenance, scratch):
             "timeSeconds": time,
             "previewSha256": file_hash(preview),
         }
+
+
+def render_stale(root, *, cli=False):
+    """Remove what unindexed shaders left behind, then render the stills that are missing or out of date."""
+    tool, _, python = find_render_tools()
+    cache = root / ".cache/gallery"
+    cache.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(dir=cache) as directory:
+        scratch = Path(directory)
+        verify_shader_tool(root, tool, python, scratch)
+
+        def assemble(shader_id, output):
+            run_render_command(
+                [tool, "library", "assemble", str(root), "shader", shader_id,
+                 "--output", str(output), "--python", python],
+                scratch,
+            )
+
+        index = remove_unindexed_previews(root)
+        indexed = index["shaders"]
+        # Reject invalid timestamps even when no still needs rendering.
+        read_preview_times(root, indexed)
+        stale, orphans = find_stale_stills(root, indexed, scratch, assemble, warn_quietly)
+    if orphans:
+        warn_quietly(orphans_message(orphans))
+    if not stale:
+        print_status(f"All {len(indexed)} gallery stills are current")
+        return
+    for shader_id, issue in stale.items():
+        print_status(f"{shader_id}: {issue}", flush=True)
+    render(root, index, argparse.Namespace(shader=list(stale)), cli=cli)
+
+
+def remove_unindexed_previews(root):
+    """Delete the stills, provenance records, and timestamps of unindexed shaders. Return the index used."""
+    removed = []
+    warnings = []
+    try:
+        with ExitStack() as outputs:
+            gallery = outputs.enter_context(open_input_directory(root, PREVIEW_DIRECTORY.parent))
+            lock_descriptor = outputs.enter_context(open_render_lock(gallery))
+            acquire_render_lock(gallery, lock_descriptor)
+            # Read the index under the lock. A session that held it may have indexed a shader and published its still.
+            index = read_gallery_index(root)
+            indexed = set(index["shaders"])
+            times = read_preview_config(root, PREVIEW_TIMES_PATH, parent_fd=gallery)
+            # Every still is stale when provenance is unreadable, so the render that follows rebuilds the file.
+            provenance, _ = read_render_provenance(
+                root, gallery, full_render=True, report_warning=lambda message: None,
+            )
+            previews = outputs.enter_context(open_render_previews(gallery, missing_ok=True))
+            # Render only creates stills named for a shader ID. Leave any other file for its owner.
+            stills = [
+                PREVIEW_DIRECTORY / name for name in ([] if previews is None else sorted(os.listdir(previews)))
+                if name.endswith(".webp") and valid_id(Path(name).stem) and Path(name).stem not in indexed
+            ]
+            unindexed = {path.stem for path in stills} | (set(provenance) - indexed)
+
+            def remove_entries(path, entries):
+                leftovers = unindexed & set(entries)
+                if not leftovers:
+                    return
+                kept = {shader_id: entry for shader_id, entry in entries.items() if shader_id not in leftovers}
+                staged = stage_render_provenance(gallery, outputs, kept, warnings.append, path=path)
+                require_current_render_lock(gallery, lock_descriptor)
+                replace_render_output(staged, gallery, path, source_directory=gallery, report_warning=warnings.append)
+                removed.append(f"Removed {format_keys(leftovers)} from {path}")
+
+            # A timestamp without a still or a record may be a misspelled ID, so it stays and render rejects it.
+            # Remove timestamps first, so an interrupted run leaves the evidence that the next one needs.
+            remove_entries(PREVIEW_TIMES_PATH, times)
+            for path in stills:
+                output_is_link(previews, path)
+                require_current_render_lock(gallery, lock_descriptor)
+                with file_io(path):
+                    os.unlink(path.name, dir_fd=previews)
+                removed.append(f"Removed {path}")
+            remove_entries(PROVENANCE_PATH, provenance)
+    finally:
+        # Report after releasing the lock, because a full pipe can block these writes.
+        for message in warnings:
+            warn_quietly(message)
+        for message in removed:
+            print_status(message)
+    return index
 
 
 def require_utf8(value, field):
@@ -1330,6 +1432,51 @@ def preview_issue(assembled, preview, record, expected_time):
     return None
 
 
+def read_preview_records(root, indexed, report_warning):
+    """Return the timestamps, or None when they cannot be read, and the provenance records."""
+    try:
+        preview_times = read_preview_times(root, indexed, warn=report_warning)
+    except (OSError, ValueError) as error:
+        report_warning(f"{error}. Skipping preview timestamp comparisons.")
+        preview_times = None
+    try:
+        provenance = read_provenance(root)
+    except (OSError, ValueError) as error:
+        report_warning(f"Cannot read preview provenance: {error}")
+        provenance = {}
+    return preview_times, provenance
+
+
+def orphans_message(orphans):
+    return f"Remove preview files or provenance for unindexed shaders: {format_keys(orphans)}."
+
+
+def find_stale_stills(root, indexed, scratch, assemble, report_warning):
+    """Return why each missing or outdated still needs a render, and the unindexed IDs with leftovers.
+
+    The assemble callback writes the assembled source of a shader ID to a path.
+    """
+    preview_times, provenance = read_preview_records(root, indexed, report_warning)
+    previews = scratch / "previews"
+    sources = scratch / "sources"
+    previews.mkdir()
+    sources.mkdir()
+    copied, orphans = copy_previews(root, set(indexed), previews, report_warning)
+    orphans.update(set(provenance) - set(indexed))
+    stale = {}
+    for shader_id in indexed:
+        if shader_id not in copied:
+            stale[shader_id] = "preview is missing"
+            continue
+        assembled = sources / f"{shader_id}.metal"
+        assemble(shader_id, assembled)
+        time = None if preview_times is None else preview_times.get(shader_id, DEFAULT_TIME)
+        issue = preview_issue(assembled, previews / f"{shader_id}.webp", provenance.get(shader_id), time)
+        if issue:
+            stale[shader_id] = issue
+    return stale, orphans
+
+
 def uncommitted_inputs(root, metadata_by_id):
     paths = ["index.json", "shader_checker.lock.json"]
     shared = set()
@@ -1343,13 +1490,17 @@ def uncommitted_inputs(root, metadata_by_id):
     )
 
 
-def write_warning_summary(warnings, *, failed=False, failure_detail=None):
+def write_warning_summary(
+    warnings, *, failed=False, failure_detail=None, command="build", title="Shader gallery preview check",
+):
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
         return
     failure_sections = []
     if failed:
-        failure_sections.append("Gallery build failed. The preview check was incomplete. See the step log for details.")
+        failure_sections.append(
+            f"Gallery {command} failed. The preview check was incomplete. See the step log for details."
+        )
         if failure_detail:
             failure_sections.append("<pre>" + html.escape(failure_detail) + "</pre>")
     sections = list(failure_sections)
@@ -1359,7 +1510,7 @@ def write_warning_summary(warnings, *, failed=False, failure_detail=None):
         sections.append("No gallery warnings.")
 
     def formatted_summary(parts):
-        return ("### Shader gallery preview check\n\n" + "\n\n".join(parts) + "\n\n").encode("utf-8")
+        return (f"### {title}\n\n" + "\n\n".join(parts) + "\n\n").encode("utf-8")
 
     try:
         with Path(summary_path).open("ab") as summary:
@@ -1459,24 +1610,88 @@ def read_gallery_index(root, *, report_warning=None):
     return index
 
 
-def build(root, *, checker_artifact=None):
+@contextmanager
+def summarize_warnings(**summary):
+    """Yield a function that reports a warning, and the list of warnings that the step summary will include."""
     warnings = []
 
-    def build_warning(message):
+    def report_warning(message):
         warn(message)
         warnings.append(message)
 
     failed = True
     failure_detail = None
     try:
-        index = read_gallery_index(root, report_warning=build_warning)
-        build_site(root, index, build_warning, checker_artifact)
+        yield report_warning, warnings
         failed = False
     except AssemblyError as error:
         failure_detail = error.summary
         raise
     finally:
-        write_warning_summary(warnings, failed=failed, failure_detail=failure_detail)
+        write_warning_summary(warnings, failed=failed, failure_detail=failure_detail, **summary)
+
+
+def build(root, *, checker_artifact=None):
+    with summarize_warnings() as (build_warning, _):
+        index = read_gallery_index(root, report_warning=build_warning)
+        build_site(root, index, build_warning, checker_artifact)
+
+
+def check(root, *, checker_artifact=None):
+    """Raise ValueError unless every indexed shader has a current still and unindexed shaders have none."""
+    with summarize_warnings(command="check", title="Shader gallery still check") as (report_problem, problems):
+        index = read_gallery_index(root, report_warning=report_problem)
+        indexed = index["shaders"]
+        cache = root / ".cache/gallery"
+        cache.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache) as directory:
+            scratch = Path(directory)
+            checker = copy_verified_checker(root, checker_artifact, scratch)
+
+            def assemble(shader_id, output):
+                assemble_shader(checker, root, shader_id, output)
+
+            stale, orphans = find_stale_stills(root, indexed, scratch, assemble, report_problem)
+        for shader_id, issue in stale.items():
+            report_problem(f"{shader_id}: {issue}.")
+        if orphans:
+            report_problem(orphans_message(orphans))
+    if problems:
+        raise ValueError(
+            f"{len(problems)} gallery {'problem' if len(problems) == 1 else 'problems'} found. On a Mac, "
+            "tools/shader_gallery.py render --stale refreshes stills and removes leftovers. "
+            "Review the result, then commit gallery/"
+        )
+    print(f"All {len(indexed)} gallery stills are current")
+
+
+def copy_verified_checker(root, checker_artifact, scratch):
+    """Copy the prepared or supplied portable checker into scratch and verify the copy against the lock."""
+    bootstrap = [sys.executable, "-I", str(root / "tools/checker_bootstrap.py")]
+    if checker_artifact is None:
+        prepared = subprocess.check_output([*bootstrap, "prepare"], text=True)
+        checker_artifact = Path(json.loads(prepared)["artifactPath"])
+        checker_origin = "the prepared cache"
+    else:
+        checker_origin = "--checker-artifact"
+    checker = scratch / "checker.pyz"
+    shutil.copyfile(checker_artifact, checker)
+    try:
+        subprocess.run([*bootstrap, "verify-artifact", "--artifact", str(checker)], check=True)
+    except subprocess.CalledProcessError as error:
+        raise ValueError(
+            f"Could not verify checker from {checker_origin}: {checker_artifact}"
+            f" ({process_status(error.returncode)})"
+        ) from error
+    return checker
+
+
+def assemble_shader(checker, root, shader_id, output):
+    run_assembly(
+        [sys.executable, "-I", str(checker), "assemble", str(root), "shader", shader_id,
+         "--output", str(output)],
+        shader_id,
+    )
 
 
 def replace_site(site, destination, report_warning):
@@ -1661,16 +1876,7 @@ def build_site(root, index, build_warning, checker_artifact):
         ["git", "-C", str(root), "rev-parse", "HEAD"], text=True,
     ).strip()
     indexed = index["shaders"]
-    try:
-        preview_times = read_preview_times(root, indexed, warn=build_warning)
-    except (OSError, ValueError) as error:
-        build_warning(f"{error}. Skipping preview timestamp comparisons.")
-        preview_times = None
-    try:
-        provenance = read_provenance(root)
-    except (OSError, ValueError) as error:
-        build_warning(f"Cannot read preview provenance: {error}")
-        provenance = {}
+    preview_times, provenance = read_preview_records(root, indexed, build_warning)
 
     destination = root / "dist/HolodeckShaders"
     destination.parent.mkdir(exist_ok=True)
@@ -1685,25 +1891,9 @@ def build_site(root, index, build_warning, checker_artifact):
         copied_previews, orphans = copy_previews(root, set(indexed), previews, build_warning)
         orphans.update(set(provenance) - set(indexed))
         if orphans:
-            build_warning(f"Remove preview files or provenance for unindexed shaders: {format_keys(orphans)}.")
+            build_warning(orphans_message(orphans))
 
-        bootstrap = [sys.executable, "-I", str(root / "tools/checker_bootstrap.py")]
-        if checker_artifact is None:
-            prepared = subprocess.check_output([*bootstrap, "prepare"], text=True)
-            checker_artifact = Path(json.loads(prepared)["artifactPath"])
-            checker_origin = "the prepared cache"
-        else:
-            checker_origin = "--checker-artifact"
-        checker = scratch / "checker.pyz"
-        shutil.copyfile(checker_artifact, checker)
-        try:
-            subprocess.run([*bootstrap, "verify-artifact", "--artifact", str(checker)], check=True)
-        except subprocess.CalledProcessError as error:
-            raise ValueError(
-                f"Could not verify checker from {checker_origin}: {checker_artifact}"
-                f" ({process_status(error.returncode)})"
-            ) from error
-
+        checker = copy_verified_checker(root, checker_artifact, scratch)
         cards = []
         metadata_by_id = {}
 
@@ -1712,11 +1902,7 @@ def build_site(root, index, build_warning, checker_artifact):
             has_preview = shader_id in copied_previews
             metadata_path = Path("shaders") / shader_id / "metadata.json"
             metadata = read_gallery_metadata(root, metadata_path)
-            run_assembly(
-                [sys.executable, "-I", str(checker), "assemble", str(root), "shader", shader_id,
-                 "--output", str(assembled)],
-                shader_id,
-            )
+            assemble_shader(checker, root, shader_id, assembled)
             if has_preview:
                 published_preview = previews / f"{shader_id}.webp"
                 time = None if preview_times is None else preview_times.get(shader_id, DEFAULT_TIME)
@@ -1783,9 +1969,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="command", required=True)
     render_command = subcommands.add_parser("render", help="render local WebP stills")
-    render_command.add_argument("--shader", action="append", help="render only this indexed ID (repeatable)")
+    selection = render_command.add_mutually_exclusive_group()
+    selection.add_argument("--shader", action="append", help="render only this indexed ID (repeatable)")
+    selection.add_argument(
+        "--stale", action="store_true",
+        help="render only missing or outdated stills, and remove what unindexed shaders left behind",
+    )
     build_command = subcommands.add_parser("build", help="generate the static gallery in dist/HolodeckShaders")
-    build_command.add_argument("--checker-artifact", type=Path, help="use a prepared checker that matches the lock")
+    check_command = subcommands.add_parser("check", help="fail when a still is missing, outdated, or left behind")
+    for command in (build_command, check_command):
+        command.add_argument(
+            "--checker-artifact", type=Path, help="use a prepared checker that matches the lock",
+        )
     args = parser.parse_args()
 
     try:
@@ -1793,10 +1988,15 @@ def main():
         try:
             reopen_closed_standard_descriptors()
             if args.command == "render":
-                render(root, read_gallery_index(root), args, cli=True)
+                if args.stale:
+                    render_stale(root, cli=True)
+                else:
+                    render(root, read_gallery_index(root), args, cli=True)
                 # The stills are installed, so output that cannot be written does not change the status.
                 discard_unwritable_output(sys.stdout)
                 discard_unwritable_output(sys.stderr)
+            elif args.command == "check":
+                check(root, checker_artifact=args.checker_artifact)
             else:
                 build(root, checker_artifact=args.checker_artifact)
         except (OSError, ValueError, subprocess.CalledProcessError) as error:

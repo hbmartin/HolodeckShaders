@@ -529,8 +529,9 @@ class BuildSummaryTests(unittest.TestCase):
                 self.assertFalse(list(self.site.parent.glob(".gallery-backup-*")))
                 page = (self.site / "index.html").read_text(encoding="utf-8")
                 self.assertEqual(page.count('id="aurora"'), 1)
-                self.assertIn('data-shaders="aurora waves"', page)
-                self.assertIn('data-shaders="waves aurora"', page)
+                # The index lists aurora first, so waves is newer and leads both filters and the cards.
+                self.assertEqual(page.count('data-shaders="waves aurora"'), 2)
+                self.assertLess(page.index('id="waves"'), page.index('id="aurora"'))
                 summary = self.summary.read_text(encoding="utf-8")
                 self.assertIn("index.json: shaders[1]: duplicate shader ID &#x27;aurora&#x27;", summary)
                 self.assertIn("index.json: collections[0].shaderIDs[2]: duplicate shader ID &#x27;waves&#x27;", summary)

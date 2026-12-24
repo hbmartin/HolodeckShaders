@@ -1,6 +1,6 @@
 # Shader gallery
 
-The [public gallery](https://hbmartin.github.io/HolodeckShaders/) follows the order and collections in `index.json`. GitHub Pages serves the reviewed stills and assembled Metal files. HolodeckMac continues to generate its own in-app previews.
+The [public gallery](https://hbmartin.github.io/HolodeckShaders/) shows the scenes and collections in `index.json`, newest first. It treats later entries in the `shaders` list as newer, so append new scenes to the end. Collection filters use the same order. GitHub Pages serves the reviewed stills and assembled Metal files. HolodeckMac continues to generate its own in-app previews.
 
 ## Render and review stills
 

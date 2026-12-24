@@ -30,4 +30,4 @@ Estimate: up to 64 distance steps, plus exponential/power lighting calculations;
 
 ## Reuse and origin
 
-Derived from `shaders/chrome/body.metal`, `shaders/brushed-gold/body.metal`, `shaders/iridescent/body.metal`. Copy and adapt recipe functions; shared helpers remain canonical. Compile and render the example after changes. See `docs/shader-authoring.md` for the runtime and publication contract.
+Derived from the retired Chrome, Brushed Gold and Iridescent scenes. Copy and adapt recipe functions; shared helpers remain canonical. Compile and render the example after changes. See `docs/shader-authoring.md` for the runtime and publication contract.

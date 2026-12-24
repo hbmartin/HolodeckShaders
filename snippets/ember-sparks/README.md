@@ -11,7 +11,7 @@ float3 hdEmberLayer(float2 uv, float2 screen, float phase, float layerSeed);
 
 Returns additive RGB light (core peaks at about 1.5 in red; bloom up to 0.6). Helpers in the same file: `hdEmberWrap`, `hdEmberHash4` (four random values per cell on a 256-cell periodic lattice), `hdEmberDrift` and `hdEmberRotate`. No common helpers are required.
 
-Canonical source: `snippets/ember-sparks/code.metal`. Example: `snippets/ember-sparks/example.metal`. Finished scene: `shaders/ember-drift/body.metal`.
+Canonical source: `snippets/ember-sparks/code.metal`. Example: `snippets/ember-sparks/example.metal`.
 
 ## Coordinates
 
@@ -30,7 +30,7 @@ Only the spark's own cell is evaluated, so sparks cannot cross cell borders; the
 
 ## Cost
 
-Measured: the four-layer spark loop in `shaders/ember-drift` costs about 1.8 ms per frame at 3840×2160 on an Apple M2 Pro (whole scene 3.6 ms, scene without sparks 1.8 ms; the split is approximate because it comes from disabling parts). Each layer is one 4-output hash and a sincos for every pixel; pixels farther than `reach` from the cell's spark exit early, so the flutter hashes and distance math run on only a few percent of pixels.
+Measured: the four-layer spark loop in the retired Ember Drift scene cost about 1.8 ms per frame at 3840×2160 on an Apple M2 Pro (whole scene 3.6 ms, scene without sparks 1.8 ms; the split is approximate because it comes from disabling parts). Each layer is one 4-output hash and a sincos for every pixel; pixels farther than `reach` from the cell's spark exit early, so the flutter hashes and distance math run on only a few percent of pixels.
 
 ## Reuse and origin
 

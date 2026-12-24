@@ -6,11 +6,7 @@
   "origin": {
     "attribution": "Holodeck repository shader source",
     "license": "See repository provenance; no additional license inferred",
-    "shaderIDs": [
-      "chrome",
-      "brushed-gold",
-      "iridescent"
-    ]
+    "shaderIDs": []
   },
   "requiredShared": [
     "common",

@@ -30,4 +30,4 @@ Estimate: three layers, each with three hashes and an exponential. No textures.
 
 ## Reuse and origin
 
-Derived from `shaders/starfield/body.metal`. Copy and adapt recipe functions; shared helpers remain canonical. Compile and render the example after changes. See `docs/shader-authoring.md` for the runtime and publication contract.
+Derived from the retired Starfield scene. Copy and adapt recipe functions; shared helpers remain canonical. Compile and render the example after changes. See `docs/shader-authoring.md` for the runtime and publication contract.

@@ -11,30 +11,16 @@
     ],
     "shaders/aurora/body.metal": [],
     "shaders/black-parade/body.metal": [],
-    "shaders/brushed-gold/body.metal": [],
-    "shaders/chrome/body.metal": [],
     "shaders/dramamine-sunset/body.metal": [],
-    "shaders/ember-drift/body.metal": [
-      "sparks-from-fire",
-      "hoskins-hash"
-    ],
     "shaders/evening-and-morning/body.metal": [],
-    "shaders/fireworks/body.metal": [
-      "bigwings-fireworks",
-      "hoskins-hash"
-    ],
     "shaders/force-shield/body.metal": [
       "ashima-webgl-noise"
     ],
     "shaders/gingerbread-lane/body.metal": [],
     "shaders/green-caresses/body.metal": [],
     "shaders/holodeck-grid/body.metal": [],
-    "shaders/iridescent/body.metal": [],
     "shaders/kaleidoscope/body.metal": [],
     "shaders/launch-operations/body.metal": [],
-    "shaders/light-grid/body.metal": [
-      "inferno"
-    ],
     "shaders/matrix-corridor/body.metal": [
       "inside-the-matrix",
       "hoskins-hash"
@@ -50,10 +36,6 @@
     "shaders/rift-run/body.metal": [],
     "shaders/saguaro-sunrise/body.metal": [],
     "shaders/side-view-of-the-ocean/body.metal": [],
-    "shaders/sonar-pulse/body.metal": [
-      "inferno"
-    ],
-    "shaders/starfield/body.metal": [],
     "shaders/sunlit-shallows/body.metal": [
       "swiftshaders",
       "hoskins-hash"

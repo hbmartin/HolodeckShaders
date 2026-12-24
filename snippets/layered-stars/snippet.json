@@ -6,9 +6,7 @@
   "origin": {
     "attribution": "Holodeck repository shader source",
     "license": "See repository provenance; no additional license inferred",
-    "shaderIDs": [
-      "starfield"
-    ]
+    "shaderIDs": []
   },
   "requiredShared": [
     "common"

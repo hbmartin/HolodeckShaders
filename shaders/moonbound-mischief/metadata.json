@@ -1,0 +1,47 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.16,
+      0.28,
+      0.39
+    ],
+    [
+      0.76,
+      0.73,
+      0.65
+    ]
+  ],
+  "description": "A small pearl-and-titanium lunar fox bounds playfully across cratered silver regolith. Articulated paws paddle in low gravity, its flexible tail wags, and cyan optics catch the sunlight beneath a blue cloud-wrapped Earth. Procedural relief, hard shadows and physically inspired materials give the single-pass scene a cinematic realism.",
+  "id": "moonbound-mischief",
+  "name": "Moonbound Mischief",
+  "shared": [
+    "common",
+    "fragment"
+  ],
+  "discovery": {
+    "tags": [
+      "moon",
+      "lunar",
+      "critter",
+      "animal",
+      "sci-fi",
+      "earth",
+      "space",
+      "robot",
+      "craters",
+      "realistic"
+    ],
+    "moods": [
+      "dreamy"
+    ],
+    "motion": "steady"
+  },
+  "reuse": {
+    "snippets": [
+      "value-noise",
+      "fbm"
+    ],
+    "references": []
+  }
+}

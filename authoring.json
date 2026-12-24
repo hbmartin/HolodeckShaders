@@ -150,7 +150,8 @@
     ],
     "snippets/voronoi/example.metal": [],
     "shaders/butter-pug-bedroom/body.metal": [],
-    "shaders/beagle-brew/body.metal": []
+    "shaders/beagle-brew/body.metal": [],
+    "shaders/moonbound-mischief/body.metal": []
   },
   "upstreamRequirements": {
     "ashima-webgl-noise": {

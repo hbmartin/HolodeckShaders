@@ -28,6 +28,7 @@ float inletRidge(float x, float layer) {
 
 float3 inletScene(float2 p, float time, ShaderEnvironmentUniforms env, float2 impact, float age) {
     float daylight = smoothstep(-0.16, 0.19, env.sunAltitude);
+    float directSun = smoothstep(0.0, 0.19, env.sunAltitude);
     float amber = exp(-3.5 * abs(env.sunAltitude - 0.06));
     float summer = 0.5 - 0.5 * cos(6.283185 * env.yearFraction);
     float clockPhase = env.daySeconds * (6.283185 / 86400.0);
@@ -78,7 +79,7 @@ float3 inletScene(float2 p, float time, ShaderEnvironmentUniforms env, float2 im
         float3 water = mix(float3(0.006, 0.019, 0.058), float3(0.025, 0.22, 0.26), daylight);
         sky = mix(sky, water, 0.24 + depth * 1.15);
         float path = abs(view.x - sun.x) / (0.04 + depth * 0.34);
-        sky += light * daylight * exp(-path * path) * smoothstep(0.04, 0.46, chop) * 1.8;
+        sky += light * directSun * exp(-path * path) * smoothstep(0.04, 0.46, chop) * 1.8;
         sky += float3(0.15, 0.36, 0.42) * smoothstep(0.38, 0.71, chop) * (0.22 + daylight);
     }
 

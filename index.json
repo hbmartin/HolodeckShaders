@@ -28,7 +28,8 @@
         "moonbound-mischief",
         "grand-tour",
         "redwood-cathedral",
-        "solar-inlet"
+        "solar-inlet",
+        "banff-chateau"
       ]
     },
     {
@@ -73,7 +74,8 @@
         "lattice-drop",
         "grand-tour",
         "conway-reef",
-        "a-word-takes-shape"
+        "a-word-takes-shape",
+        "thanksgiving-parade"
       ]
     }
   ],
@@ -117,6 +119,8 @@
     "conway-reef",
     "redwood-cathedral",
     "a-word-takes-shape",
-    "solar-inlet"
+    "solar-inlet",
+    "banff-chateau",
+    "thanksgiving-parade"
   ]
 }

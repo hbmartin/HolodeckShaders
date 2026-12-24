@@ -10,6 +10,7 @@
       "swiftui-new-metal-shaders"
     ],
     "shaders/aurora/body.metal": [],
+    "shaders/banff-chateau/body.metal": [],
     "shaders/black-parade/body.metal": [],
     "shaders/dramamine-sunset/body.metal": [],
     "shaders/evening-and-morning/body.metal": [],
@@ -41,6 +42,7 @@
       "swiftshaders",
       "hoskins-hash"
     ],
+    "shaders/thanksgiving-parade/body.metal": [],
     "shaders/wagging-workday/body.metal": [],
     "shaders/warp-speed/body.metal": [
       "warp-speed-2"

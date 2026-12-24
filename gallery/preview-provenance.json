@@ -14,6 +14,11 @@
     "sourceSha256": "b7786d5b6982c3517c2b95efe3685e1bb49676ca5b2c43920aca0a9dc33e45a6",
     "timeSeconds": 3
   },
+  "banff-chateau": {
+    "previewSha256": "5572ab280981c172d71f37ad29503b0e7162548a2ae52b03673a8f83179f2958",
+    "sourceSha256": "6db5630402ec8ee433d96468b3a7c1fd55f919c3f34ef0714373b5b3b56dce30",
+    "timeSeconds": 3
+  },
   "beagle-brew": {
     "previewSha256": "0b9271ba3fc383b18977a30a383d36d774dca4bad1f434d4fcbdbf88d0765770",
     "sourceSha256": "d6f20d2916005fc9c753fa0738be1255ee8b156f336dc18fecc8abe6b58df8a9",
@@ -163,6 +168,11 @@
     "previewSha256": "acd0c21172083bdeaf273027ece4b427827a4adb0bae82371ef0d7eaf1bfc157",
     "sourceSha256": "a7f5e15722c506b4c406cc27d9f0a76e43fe970b147836d75edee59705a5a83c",
     "timeSeconds": 3
+  },
+  "thanksgiving-parade": {
+    "previewSha256": "8a82c0ebce98d67bc2cc302beb146ce74d72bfb953f38b24411647cd24f79816",
+    "sourceSha256": "c659f1387161e6565a99d1aeda613f995428b2ccb8a211f4bb1f29c33094c3fb",
+    "timeSeconds": 37.3
   },
   "too-many-teddies": {
     "previewSha256": "760919c84ea1caf2477680859e54ffcb9633e71a6880f027739e1a926ddbb717",

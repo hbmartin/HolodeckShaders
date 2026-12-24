@@ -1,0 +1,52 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.07,
+      0.11,
+      0.26
+    ],
+    [
+      0.96,
+      0.62,
+      0.16
+    ]
+  ],
+  "description": "A storybook tracker for the Macy's Thanksgiving Day Parade. The scene opens on the Manhattan skyline over an autumn Central Park, then tilts down to an illustrated map. A drum major traces a golden ribbon along the 2.5-mile route from 77th Street and Central Park West, round Columbus Circle and down 6th Avenue to Herald Square, lighting a pin at each of the six milestones. Two milestones in each 60-second cycle open into a street scene with marching bands, floats, giant balloons and confetti, and three cycles visit all six. A position bar counts the streets and miles.",
+  "discovery": {
+    "moods": [
+      "calm",
+      "dreamy"
+    ],
+    "motion": "slow",
+    "tags": [
+      "thanksgiving",
+      "parade",
+      "new-york",
+      "manhattan",
+      "map",
+      "skyline",
+      "autumn",
+      "holiday",
+      "balloons",
+      "marching-band",
+      "confetti",
+      "storybook",
+      "cartoon",
+      "educational"
+    ]
+  },
+  "id": "thanksgiving-parade",
+  "name": "Thanksgiving Parade",
+  "reuse": {
+    "references": [],
+    "snippets": [
+      "value-noise",
+      "fbm"
+    ]
+  },
+  "shared": [
+    "common",
+    "fragment"
+  ]
+}

@@ -1,0 +1,51 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.19,
+      0.41,
+      0.8
+    ],
+    [
+      0.96,
+      0.7,
+      0.19
+    ]
+  ],
+  "description": "An autumn afternoon in the Canadian Rockies. A stone château hotel with steep slate roofs stands backlit under snow-banded limestone peaks. The camera trucks slowly from side to side, so the sun slips behind the great tower's spire and bursts out again in a star of rays, and the hotel's long shadows swing across the forecourt where two guests stand. Cloud drifts over the summits, golden larches shimmer among the spruce and flags stir under the entrance canopy.",
+  "discovery": {
+    "moods": [
+      "calm"
+    ],
+    "motion": "slow",
+    "tags": [
+      "banff",
+      "rockies",
+      "canada",
+      "alberta",
+      "mountains",
+      "chateau",
+      "hotel",
+      "castle",
+      "autumn",
+      "larch",
+      "sunburst",
+      "lens-flare",
+      "landscape",
+      "parallax"
+    ]
+  },
+  "id": "banff-chateau",
+  "name": "Banff Chateau",
+  "reuse": {
+    "references": [],
+    "snippets": [
+      "value-noise",
+      "fbm"
+    ]
+  },
+  "shared": [
+    "common",
+    "fragment"
+  ]
+}

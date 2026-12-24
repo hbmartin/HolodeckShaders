@@ -12,7 +12,7 @@
       0.39
     ]
   ],
-  "description": "A quiet visual story of next-word generation. A familiar sentence separates into glowing word pieces, curved threads reveal relationships, and a small signal crosses four sparse layers. Several possible endings appear; MAT joins the sentence before the seamless 32-second loop begins again.",
+  "description": "An animated explainer of how a language model picks the next word. THE CAT SAT ON THE [?] reads left to right, attention arcs link the words, and one bright signal crosses five plainly named layers to four scored candidates. MAT wins at 84% and completes the sentence before the seamless 32-second loop begins again.",
   "id": "a-word-takes-shape",
   "name": "A Word Takes Shape",
   "shared": [

@@ -1,0 +1,48 @@
+{
+  "category": "PROCEDURAL",
+  "colors": [
+    [
+      0.01,
+      0.07,
+      0.11
+    ],
+    [
+      0.22,
+      0.95,
+      0.72
+    ]
+  ],
+  "description": "Conway's Game of Life grown as a glowing reef. The live board is the bright surface and every past generation sinks beneath it, so still lifes become pillars, oscillators braid and spaceships leave staircases fading into deep water. Soup pools bloom and burst among the clockwork. Drag on the Siri Remote clickpad to steer the view and press Play/Pause to ignite the nearest pool.",
+  "discovery": {
+    "moods": [
+      "dreamy"
+    ],
+    "motion": "steady",
+    "tags": [
+      "game of life",
+      "conway",
+      "cellular automaton",
+      "reef",
+      "bioluminescent",
+      "underwater",
+      "voxels",
+      "3d",
+      "glow",
+      "interactive"
+    ]
+  },
+  "id": "conway-reef",
+  "name": "Conway Reef",
+  "reuse": {
+    "references": [],
+    "snippets": [
+      "god-rays",
+      "value-noise",
+      "fbm"
+    ]
+  },
+  "shared": [
+    "common",
+    "fragment"
+  ]
+}

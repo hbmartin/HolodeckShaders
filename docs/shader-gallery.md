@@ -6,7 +6,7 @@ The [public gallery](https://hbmartin.github.io/HolodeckShaders/) shows the scen
 
 Use Xcode with the Metal Toolchain component, Python 3.9 or later, and `cwebp` (Homebrew package `webp`). Render uses the first `holodeck-shader-tool` on your PATH. If there is none, it uses the tool inside HolodeckMac.app in `/Applications` or `~/Applications`. Put the intended tool's directory first on your PATH when you have multiple installations. Keep the matching resource bundle beside the executable. The render command prints the selected absolute executable path and uses it for preflight, compilation, and rendering. Run the command from the library root with the absolute path to your chosen Python interpreter.
 
-After you add, change, or remove an indexed shader, render the stills that need it:
+`shader_lab.py finish` renders the still of the scene it finishes. After any other change to an indexed shader or a shared source, or after a removal, render the stills that need it:
 
 ```sh
 /absolute/path/to/python3 -I tools/shader_gallery.py render --stale

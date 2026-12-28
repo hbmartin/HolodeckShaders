@@ -382,6 +382,8 @@ def parser():
             child.add_argument("arguments", nargs=argparse.REMAINDER, help="Checker arguments after --")
         elif command == "verify-source":
             child.add_argument("--source", required=True, type=Path)
+            child.add_argument("--commit", help="expect this checkout commit instead of the locked sourceCommit; "
+                                                "its src/ must still match the locked artifact")
         elif command == "verify-native":
             child.add_argument("--tool", required=True, type=Path)
             child.add_argument("--python", type=Path, default=Path("/usr/bin/python3"))
@@ -400,6 +402,8 @@ def main(arguments=None):
             verify_hash(args.artifact, pin)
             return 0
         if args.command == "verify-source":
+            if args.commit is not None:
+                pin = validate_lock(dict(pin, sourceCommit=args.commit), label="--commit")
             verify_source(pin, args.source, args.artifact)
             return 0
         if args.command == "verify-native":

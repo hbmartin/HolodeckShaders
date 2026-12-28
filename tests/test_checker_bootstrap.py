@@ -304,6 +304,31 @@ class SourceVerificationTests(unittest.TestCase):
         with self.assertRaisesRegex(bootstrap.BootstrapError, "HEAD"):
             bootstrap.verify_source(self.pin, self.root, self.artifact)
 
+    def test_other_commit_is_accepted_only_with_the_locked_sources(self):
+        self.archive()
+        lock = self.write_lock()
+
+        def verify(commit):
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                status = bootstrap.main(["verify-source", "--lock", str(lock), "--source", str(self.root),
+                                         "--artifact", str(self.artifact), "--commit", commit])
+            return status, errors.getvalue()
+
+        (self.root / "tests/test_checker.py").write_text("raise SystemExit(0)\n")
+        self.git("add", "tests")
+        self.commit()
+        newer = self.git("rev-parse", "HEAD").decode().strip()
+        self.assertEqual(verify(newer), (0, ""))
+        self.assertEqual(verify(self.pin["sourceCommit"])[0], 2)
+        self.assertEqual(verify("main")[0], 2)
+        (self.package / "cli.py").write_text("changed = True\n")
+        self.git("add", "src")
+        self.commit()
+        status, message = verify(self.git("rev-parse", "HEAD").decode().strip())
+        self.assertEqual(status, 2)
+        self.assertIn("cli.py", message)
+
     def test_clean_checkout_allows_untracked_scratch_files(self):
         self.archive()
         scratch = self.root / ".cache/scratch.json"

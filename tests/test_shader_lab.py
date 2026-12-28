@@ -35,10 +35,19 @@ times = json.loads((root / "gallery/preview-times.json").read_text())
 records[shader_id] = {"timeSeconds": times.get(shader_id, 3.0)}
 path.write_text(json.dumps(records))
 '''
+# Stands in for the preflight and records that it ran.
+BOOTSTRAP = r'''
+import os, pathlib, sys
+assert sys.argv[1] == "verify-native", sys.argv
+if os.environ.get("FIXTURE_PREFLIGHT") == "fail":
+    sys.exit("the native tool does not match the lock")
+pathlib.Path(__file__).with_name("preflight-ran").touch()
+'''
 # Stands in for the native tool. It rejects a library that contains an unfinished scene.
 TOOL = r'''
 import pathlib, sys
 assert sys.argv[1:3] == ["library", "validate"], sys.argv
+assert (pathlib.Path(sys.argv[3]) / "tools/preflight-ran").exists(), "GPU validation started before the preflight"
 for body in pathlib.Path(sys.argv[3]).glob("shaders/*/body.metal"):
     if b"unfinished" in body.read_bytes():
         sys.exit(f"error: {body} is unfinished")
@@ -168,6 +177,7 @@ class SceneTests(unittest.TestCase):
         for name in ("common", "fragment"):
             self.write(f"shared/{name}.metal", "// shared\n")
         self.write("tools/shader_gallery.py", GALLERY)
+        self.write("tools/checker_bootstrap.py", BOOTSTRAP)
         self.write(".gitignore", "/.cache/\n")
         self.write("gallery/.render.lock", "")
         for shader_id in ("aurora", "waves"):
@@ -320,16 +330,52 @@ class SceneTests(unittest.TestCase):
         self.add_scene()
         command = ("finish", "ember-field", "--collection", "calm", "--message", "Add Ember Field")
         self.assertEqual(self.lab(*command), 3)
-        install = lab.install_still
-
-        def commit_first(*arguments):
-            self.git("commit", "--quiet", "--allow-empty", "-m", "Another session")
-            install(*arguments)
-
-        with mock.patch.object(lab, "install_still", side_effect=commit_first):
+        with self.after_the_checks(lambda: self.git("commit", "--quiet", "--allow-empty", "-m", "Another session")):
             self.assertEqual(self.lab(*command), 2)
         self.assertIn("update-ref failed", self.errors.getvalue())
         self.assertEqual(self.git("log", "-1", "--format=%s"), "Another session")
+
+    def test_an_edit_made_during_the_checks_is_not_committed(self):
+        self.add_scene()
+        self.write("shaders/ember-field/notes.txt", "checked\n")
+        command = ("finish", "ember-field", "--collection", "calm", "--message", "Add Ember Field")
+        self.assertEqual(self.lab(*command), 3)
+
+        def edit():
+            self.write(lab.body_path("ember-field"), "// not checked\n")
+            self.write("shaders/ember-field/notes.txt", "not checked\n")
+
+        with self.after_the_checks(edit):
+            self.assertEqual(self.lab(*command), 0, self.errors.getvalue())
+        self.assertEqual(self.git("show", f"HEAD:{lab.body_path('ember-field')}"), "// embers")
+        self.assertEqual(self.git("show", "HEAD:shaders/ember-field/notes.txt"), "checked")
+        self.assertEqual((self.root / lab.body_path("ember-field")).read_text(encoding="utf-8"), "// not checked\n")
+        self.assertIn(f" M {lab.body_path('ember-field')}", self.output.getvalue())
+
+    def after_the_checks(self, action):
+        run_together = lab.run_together
+
+        def run(*arguments):
+            run_together(*arguments)
+            action()
+
+        return mock.patch.object(lab, "run_together", side_effect=run)
+
+    def test_failed_preflight_stops_before_native_work(self):
+        self.add_scene()
+        with mock.patch.dict(os.environ, {"FIXTURE_PREFLIGHT": "fail"}), mock.patch.object(lab, "run_together") as run:
+            self.assertEqual(self.lab("finish", "ember-field", "--collection", "calm"), 2)
+        self.assertIn("does not match the lock", self.errors.getvalue())
+        run.assert_not_called()
+
+    def test_sessions_that_register_scenes_together_keep_every_entry(self):
+        names = [f"scene-{number}" for number in range(12)]
+        commands = [[sys.executable, "-I", str(SCRIPT), "--root", str(self.root), "new", name, "--name", name]
+                    for name in names]
+        processes = [subprocess.Popen(command, stdout=subprocess.DEVNULL) for command in commands]
+        self.assertEqual([process.wait() for process in processes], [0] * len(names))
+        sources = lab.read_json(self.root / lab.AUTHORING)["sourceRequirements"]
+        self.assertLessEqual(set(map(lab.body_path, names)), set(sources))
 
     def test_shared_files_and_push_options_are_checked_first(self):
         self.add_scene()

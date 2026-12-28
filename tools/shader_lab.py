@@ -84,8 +84,16 @@ def write_file(path, data):
         raise
 
 
+@contextlib.contextmanager
+def shared_files_lock(root):
+    """Keep other sessions and gallery renders from changing the shared files between a read and a write."""
+    with open(root / "gallery/.render.lock", "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def update_json(root, name, change):
-    """Reread the file just before changing it, because another session may have edited it."""
+    """Reread and change a shared file. The caller holds shared_files_lock."""
     path = root / name
     text = path.read_text(encoding="utf-8")
     updated = dump_json(name, change(json.loads(text)))
@@ -347,7 +355,8 @@ def command_new(root, args):
         raise LabError(f"{destination} already exists") from error
     write_file(destination / "metadata.json", dump_json("metadata.json", metadata).encode("utf-8"))
     write_file(destination / "body.metal", body.encode("utf-8"))
-    update_json(root, AUTHORING, lambda authoring: with_source(authoring, args.id, args.upstream))
+    with shared_files_lock(root):
+        update_json(root, AUTHORING, lambda authoring: with_source(authoring, args.id, args.upstream))
     print(f"Created shaders/{args.id} and registered its body in {AUTHORING}")
 
 
@@ -536,8 +545,13 @@ def settle_index(before, after, work):
     ])
 
 
+def stage_bytes(root, index, name, data):
+    blob = git(root, "hash-object", "-w", "--stdin", data=data)
+    git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}", index=index)
+
+
 def stage_scene(root, base, shader_id, documents, include, index):
-    """Stage the base commit plus this scene in a separate Git index, and return the tree."""
+    """Stage the base commit plus this scene in a separate Git index."""
     git(root, "read-tree", base, index=index)
     paths = [f"shaders/{shader_id}", *include]
     if (root / still_path(shader_id)).exists():
@@ -546,9 +560,7 @@ def stage_scene(root, base, shader_id, documents, include, index):
     for name in SHARED_FILES:
         committed = json.loads(git(root, "show", f"{base}:{name}"))
         text = dump_json(name, scene_only(name, committed, documents[name], shader_id))
-        blob = git(root, "hash-object", "-w", "--stdin", data=text.encode("utf-8"))
-        git(root, "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}", index=index)
-    return git(root, "write-tree", index=index)
+        stage_bytes(root, index, name, text.encode("utf-8"))
 
 
 def check_scene_is_filled_in(root, shader_id):
@@ -574,15 +586,6 @@ def run_together(commands, cwd, environment):
                 for (label, process), output in zip(processes, outputs) if process.returncode]
     if failures:
         raise LabError("\n\n".join(failures))
-
-
-def install_still(root, shader_id, still, record):
-    """Publish the still and its record under the lock that gallery renders use."""
-    with open(root / "gallery/.render.lock", "rb") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        (root / "gallery/previews").mkdir(exist_ok=True)
-        write_file(root / still_path(shader_id), still)
-        update_json(root, PROVENANCE, lambda records: with_entry(records, shader_id, record))
 
 
 def branch_to_push(root):
@@ -639,9 +642,10 @@ def command_finish(root, args):
         git(root, "checkout-index", "--all", f"--prefix={candidate}/", index=index)
         python = os.path.abspath(sys.executable)
         environment = dict(os.environ, PATH=os.pathsep.join([os.path.dirname(tool), os.environ.get("PATH", "")]))
+        preflight(candidate, tool)
         print("Compiling, running the GPU checks, and rendering the still...", flush=True)
         run_together([
-            # The gallery render also runs the preflight and compiles every asset.
+            # The gallery render also compiles every asset.
             ("Compile and still", [python, "-I", "tools/shader_gallery.py", "render", "--shader", args.id]),
             ("GPU validation", [tool, "library", "validate", str(candidate), "--gpu-only", "--python", python]),
         ], candidate, environment)
@@ -650,9 +654,12 @@ def command_finish(root, args):
 
         current = root / still_path(args.id)
         reviewed = current.is_file() and current.read_bytes() == still
-        for name in (AUTHORING, INDEX, TIMES):
-            update_json(root, name, lambda document, name=name: prepare(name, document))
-        install_still(root, args.id, still, record)
+        with shared_files_lock(root):
+            for name in (AUTHORING, INDEX, TIMES):
+                update_json(root, name, lambda document, name=name: prepare(name, document))
+            current.parent.mkdir(exist_ok=True)
+            write_file(current, still)
+            update_json(root, PROVENANCE, lambda records: with_entry(records, args.id, record))
         print(f"Compile, GPU checks, index, and still are ready: {still_path(args.id)}")
         if not args.message:
             print("Review the still, then run this again with --message to commit")
@@ -660,8 +667,11 @@ def command_finish(root, args):
         if not reviewed:
             print("The still is new or changed. Review it, then run the same command again to commit")
             return 3
-        documents[PROVENANCE] = read_json(root / PROVENANCE)
-        commit = commit_scene(root, branch, base, args.id, documents, args.include, args.message, index)
+        # Add the still to the files that were checked. Do not read the working copy again, because it may have changed.
+        records = with_entry(json.loads(git(root, "show", f"{base}:{PROVENANCE}")), args.id, record)
+        stage_bytes(root, index, still_path(args.id), still)
+        stage_bytes(root, index, PROVENANCE, dump_json(PROVENANCE, records).encode("utf-8"))
+        commit = commit_tree(root, branch, base, git(root, "write-tree", index=index), args.message)
     print(f"Committed {commit[:10]} on {branch}")
     remaining = git(root, "status", "--short")
     if remaining:
@@ -673,18 +683,17 @@ def command_finish(root, args):
     return 0
 
 
-def commit_scene(root, branch, base, shader_id, documents, include, message, index):
-    """Commit only this scene. Other staged and unstaged work stays as it is."""
-    before = json.loads(git(root, "show", f"{base}:{INDEX}"))
-    tree = stage_scene(root, base, shader_id, documents, include, index)
+def commit_tree(root, branch, base, tree, message):
+    """Commit a checked tree. Other staged and unstaged work stays as it is."""
     if tree == git(root, "rev-parse", f"{base}^{{tree}}"):
         raise LabError("Nothing to commit. The branch already contains this scene")
     signing = ["-S"] if git_value(root, "config", "--bool", "commit.gpgsign") == "true" else []
     commit = git(root, "commit-tree", *signing, "-p", base, "-F", "-", tree, data=message.encode("utf-8"))
     # This fails if another session has committed since the checks ran, so its commit cannot be lost.
     git(root, "update-ref", "-m", f"commit: {message.splitlines()[0]}", f"refs/heads/{branch}", commit, base)
-    after = json.loads(git(root, "show", f"{commit}:{INDEX}"))
-    update_json(root, INDEX, lambda work: settle_index(before, after, work))
+    before, after = (json.loads(git(root, "show", f"{revision}:{INDEX}")) for revision in (base, commit))
+    with shared_files_lock(root):
+        update_json(root, INDEX, lambda work: settle_index(before, after, work))
     changed = git(root, "diff-tree", "-r", "--no-commit-id", "--name-only", "-z", commit).split("\0")
     git(root, "reset", "--quiet", "--", *filter(None, changed))
     return commit

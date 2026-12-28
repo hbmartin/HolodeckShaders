@@ -6,6 +6,10 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  # Test-only fixes can be newer than the locked checker. verify-source still requires this commit's src/
+  # to match the locked artifact. Return to the lock's sourceCommit when the lock moves past this commit.
+  CHECKER_TESTS_COMMIT: f820dc4854004d0732827e81141bc8f586f6b59b
 concurrency:
   group: library-${{ github.ref }}
   cancel-in-progress: true
@@ -40,17 +44,17 @@ jobs:
         env:
           CHECKER_ARTIFACT: ${{ steps.checker.outputs.artifactPath }}
         run: python3 -I "$CHECKER_ARTIFACT" validate "$GITHUB_WORKSPACE" --json
-      - name: Fetch tests from the checker's exact source commit
+      - name: Fetch the pinned checker tests
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ steps.checker.outputs.repository }}
-          ref: ${{ steps.checker.outputs.sourceCommit }}
+          ref: ${{ env.CHECKER_TESTS_COMMIT }}
           path: .cache/checker-source
           persist-credentials: false
       - name: Require artifact and source correspondence before running tests
         env:
           CHECKER_ARTIFACT: ${{ steps.checker.outputs.artifactPath }}
-        run: python3 -I tools/checker_bootstrap.py verify-source --source "$GITHUB_WORKSPACE/.cache/checker-source" --artifact "$CHECKER_ARTIFACT"
+        run: python3 -I tools/checker_bootstrap.py verify-source --source "$GITHUB_WORKSPACE/.cache/checker-source" --artifact "$CHECKER_ARTIFACT" --commit "$CHECKER_TESTS_COMMIT"
       - name: Require CPU unit, library and license integration tests
         working-directory: .cache/checker-source
         env:
@@ -60,7 +64,7 @@ jobs:
       - name: Require source to remain verified after tests
         env:
           CHECKER_ARTIFACT: ${{ steps.checker.outputs.artifactPath }}
-        run: python3 -I tools/checker_bootstrap.py verify-source --source "$GITHUB_WORKSPACE/.cache/checker-source" --artifact "$CHECKER_ARTIFACT"
+        run: python3 -I tools/checker_bootstrap.py verify-source --source "$GITHUB_WORKSPACE/.cache/checker-source" --artifact "$CHECKER_ARTIFACT" --commit "$CHECKER_TESTS_COMMIT"
       - name: Compare gallery ID rules with the pinned checker
         if: matrix.python-version == '3.15'
         env:

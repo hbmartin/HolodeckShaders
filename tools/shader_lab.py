@@ -71,14 +71,16 @@ def dump_json(name, document):
 
 
 def write_file(path, data):
-    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    """Replace a file in one step. The new file gets the user's normal permissions."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        with os.fdopen(descriptor, "wb") as output:
+        with open(temporary, "xb") as output:
             output.write(data)
-        os.chmod(temporary, 0o644)
         os.replace(temporary, path)
+    except FileExistsError:
+        raise
     except BaseException:
-        Path(temporary).unlink(missing_ok=True)
+        temporary.unlink(missing_ok=True)
         raise
 
 

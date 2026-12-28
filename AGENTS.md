@@ -1,6 +1,6 @@
 # Shader authoring
 
-Read `docs/shader-library.md` and `docs/shader-authoring.md` before creating or adapting shaders. Follow `skills/holodeck-authoring/SKILL.md`: search assets with `rg`, read specifications/contracts/examples directly, and scaffold from templates without overwrites.
+Start with the [shader library guide](docs/shader-library.md) before creating or adapting shaders. Use its technique view or search to find assets, then read their specifications, contracts, and examples. Follow the [Holodeck authoring skill](skills/holodeck-authoring/SKILL.md) when working in the checkout.
 
 Respect the runtime coordinate/uniform contract. Compose documented recipes deliberately; `reuse` links describe related techniques, not executable dependencies. Check snippet and reference licenses before copying code (see Licensing in `docs/shader-library.md`). Keep production shared helpers canonical and preserve original reference files.
 
